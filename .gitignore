@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Spectra app data
+.spectra/
+
+# codegraph
+.codegraph/
+
+# vscode
+.vscode/
+
+# ai related
+.spectra.yaml
+.agent/
+.agents/
+GEMINI.md
+AGENTS.md
+RTK.md

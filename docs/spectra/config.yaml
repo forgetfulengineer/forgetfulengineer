@@ -1,0 +1,57 @@
+schema: spec-driven
+
+context: |
+  ## 專案概述
+  建立 GitHub Profile Repository 暨個人技術網站文章資料中心，透過 Python 與 GitHub Actions 自動抓取最新與熱門文章、驗證正規化為 JSON，並產生 GitHub Profile README。
+
+  ## 技術棧
+  Python 3.14+、uv（uv_build）、HTTPX、Feedparser、Pydantic、Jinja2、Pytest、Ruff、JSON、GitHub Actions。
+
+  ## 系統架構與原則
+  - 資料流：GitHub Actions → Data Fetching → Validation → JSON Storage → README Generation → Git Commit
+  - 模組分離：Main/Pipeline（流程協調）、Fetchers（外部資料取得）、Models（資料模型與驗證）、Storage（JSON 讀寫）、Generator（Jinja2 模板渲染）。
+  - JSON 為 Source of Truth，README.md 為衍生結果；Python 負責業務邏輯，GitHub Actions 僅負責排程與執行。
+  - 外部資料須經 Pydantic 驗證與正規化後才可儲存；取得或驗證失敗時不得覆蓋既有有效資料。
+  - 保持簡單、可測試與易維護，不為未實作功能過度抽象。
+
+  ## 資料來源與規格
+  - 最新文章（Atom Feed）：https://forgetfulengineer.github.io/atom.xml
+    - entry 欄位：`title`、`link`（`@href`）、`id`、`published`、`updated`、`summary`、`author`（`name`, `email`）、`category`（`term`, `scheme` 區分 categories 與 tags）。
+  - 熱門文章（Popular API）：https://forgetfulengineer-ga-data.netlify.app/api/popular-posts
+    - `200 OK`：`{ code: "SUCCESS", message: string, data: { month: [{ path: string, pageviews: number }], allTime: [{ path: string, pageviews: number }] } }`。
+    - 非 `200` 錯誤：`{ code: string, message: string, data: null, errors?: any }`（如 `NOT_FOUND`、`METHOD_NOT_ALLOWED`、`CORS_FORBIDDEN`、`INTERNAL_SERVER_ERROR`）。
+  - 文章封面：`https://forgetfulengineer.github.io/gallery/covers/<slug>.webp`（`<slug>` 為文章 URL 最後一段路徑；採 HTTP `HEAD` / `GET` 驗證存在性，不存在時 fallback 至 https://forgetfulengineer.github.io/img/og_image.png ）。
+  - Profile Views：https://komarev.com/ghpvc/
+
+  ## 預期產出與行為
+  - 資料與產出：`data/articles/latest.json`、`data/articles/popular.json`、`README.md`。
+  - `README.md`：最新文章與熱門文章各顯示 5 篇，採簡潔現代且支援淺色／深色模式的 GitHub Profile 排版，文章以 16:9 封面圖片展示。
+  - `update-profile.yml`：每週一 10:00 排程觸發（GitHub Actions cron 預設 UTC，實作時確認時區換算）及 `workflow_dispatch` 手動觸發。
+
+  ## 文件撰寫通則
+  - 所有 Artifacts 一律使用繁體中文（zh-TW），技術名稱、API、套件與識別字保留英文原文。
+  - 使用清楚的 Markdown 標題層級，不重複敘述此處已提供之專案背景。
+  - 嚴格區分「已確認事實」與「預期設計／待確認事項」，不得虛構不存在的檔案、API 或決策。
+  - 規格聚焦 What / Why，設計聚焦 How，Tasks 聚焦具體實作步驟。
+
+rules:
+  proposal:
+    - 明確定義 Problem、Motivation、Goals 與 Non-goals，說明變更必要性與主要實作方向，不提前寫入過多實作細節。
+    - Impact 區塊須依目錄分類（例如：src/、tests/、templates/、data/、.github/workflows/、根目錄設定檔），並清楚區分新增、修改與刪除。
+    - 尚未存在於 Repo 的檔案路徑須標示為「預估」，不得宣稱已存在。
+    - 說明關鍵風險、相容性影響及必要的資料遷移。
+
+  specs:
+    - 遵循 BDD 格式：Requirement → Scenario → Example，所有 Scenario 使用 GIVEN / WHEN / THEN / AND。
+    - 每個 Requirement 須描述明確且可驗證的外部可觀察行為，並至少包含一個 Scenario，禁止「應該正常運作」等模糊描述。
+    - 涵蓋正常流程、邊界條件與重要失敗情境；涉及外部 API 須定義逾時、錯誤回應與無效資料處理，涉及資料儲存須定義資料完整性與失敗不覆蓋行為。
+
+  design:
+    - 遵循 Separation of Concerns 與 Python Package 慣例，明確定義各模組職責、輸入、輸出與依賴：Main/Pipeline 僅協調流程；Fetchers 不寫 JSON 或產 README；Models 不做 HTTP 或檔案 I/O；Storage 不含 API 或呈現邏輯；Generator 不直呼外部 API；GitHub Actions 不寫業務邏輯。
+    - 說明資料流、模組依賴與錯誤處理策略；JSON 更新須採用原子寫入，外部 API 失敗、驗證失敗或空資料異常時不得覆蓋既有有效資料。
+    - 優先延續現有實作，若需變更架構須說明原因與影響。
+
+  tasks:
+    - 每個 Task 預估工時不超過 2 小時（超過須拆分），具備單一、明確且可驗證的完成目標與完成條件，並對應 Proposal、Specs 與 Design 的需求。
+    - 每個 Task 須標明以 Repo 根目錄為基準的目標檔案路徑，並區分新增、修改、刪除；依實際相依性排序，無依賴且不衝突的 Task 可標記為平行執行。
+    - 禁止將多模組工作混入單一 Task 或使用空泛描述；涉及功能異動時須安排對應測試。
