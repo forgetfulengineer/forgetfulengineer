@@ -1,17 +1,33 @@
 [project]
 name = "github-profile"
 version = "0.1.0"
-description = "Add your description here"
-readme = "README.md"
+description = "GitHub Profile Repository and automated technical blog article hub"
 authors = [
     { name = "forgetfulengineer", email = "thatforgetfulengineer@gmail.com" }
 ]
 requires-python = ">=3.14"
 dependencies = []
 
-[project.scripts]
-github-profile = "github_profile:main"
+[tool.uv]
+package = false
 
-[build-system]
-requires = ["uv_build>=0.13.10,<0.14.0"]
-build-backend = "uv_build"
+[tool.ruff]
+target-version = "py314"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
