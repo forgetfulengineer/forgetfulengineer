@@ -1,0 +1,222 @@
+# fetch-latest-articles Specification
+
+## Purpose
+
+Fetches, parses, normalizes, validates, deduplicates, resolves cover images, and sorts the latest 5 articles from the configured Atom feed into unified `Article` models for downstream storage and Profile README generation.
+
+## Requirements
+
+### Requirement: Fetch Atom feed over HTTP
+The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to `https://forgetfulengineer.github.io/atom.xml`) using `httpx`, accepting an optional injected `httpx.Client` for reuse and testability, and SHALL raise an explicit error on HTTP errors, timeouts, connection failures, or unparseable feed payloads so downstream callers never mistake a failed fetch for an empty feed.
+
+#### Scenario: Successful HTTP 200 fetch and parse
+- **GIVEN** an HTTP client returning `200 OK` with a valid Atom XML payload
+- **WHEN** the Atom fetcher runs
+- **THEN** the response body is parsed via `feedparser` and returned as validated `Article` instances
+
+#### Scenario: HTTP error response
+- **GIVEN** an HTTP client returning a non-2xx status code (such as `404` or `500`)
+- **WHEN** the Atom fetcher runs
+- **THEN** the fetcher raises an HTTP status error without returning partial or empty data
+
+#### Scenario: Request timeout or connection failure
+- **GIVEN** an HTTP client raising a timeout or network transport exception
+- **WHEN** the Atom fetcher runs
+- **THEN** the fetcher propagates or wraps the transport error explicitly
+
+#### Scenario: Malformed or non-feed XML payload
+- **GIVEN** an HTTP client returning `200 OK` with invalid XML or non-Atom/non-RSS content where `feedparser` flags a fatal `bozo` error and yields no valid feed entries
+- **WHEN** the Atom fetcher runs
+- **THEN** the fetcher raises a feed parsing error
+
+
+<!-- @trace
+source: fetch-latest-articles
+updated: 2026-12-03
+code:
+  - pyproject.toml
+  - src/github_profile/fetchers/__init__.py
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/models/__init__.py
+  - src/github_profile/models/article.py
+  - tests/fixtures/atom_sample.xml
+  - uv.lock
+tests:
+  - tests/test_article_model.py
+  - tests/test_atom_fetcher.py
+-->
+
+---
+### Requirement: Normalize and validate Article data model
+The `Article` Pydantic model SHALL define required fields `title` (non-empty `str`), `url` (`HttpUrl`), `cover` (`HttpUrl`), and `published` (UTC `date`), and optional fields `categories` (`list[str]`, default `[]`) and `tags` (`list[str]`, default `[]`). The model SHALL NOT include `updated`, `summary`, or `author` fields. Timezone-aware `published` timestamps SHALL be converted to UTC before extracting the calendar date. Entries missing required fields or with unparseable `published` timestamps SHALL be excluded rather than filled with `updated` or the current time.
+
+#### Scenario: Normalize timezone-aware published timestamps to UTC date
+- **GIVEN** Atom entries or model inputs containing `published` timestamps in different timezones
+- **WHEN** `Article` normalizes `published`
+- **THEN** `published` is converted to UTC and stored as a `date`
+
+##### Example: Timezone normalization to UTC date
+| Input `published` | Normalized `published` (`date`) |
+| --- | --- |
+| `2026-11-23T11:04:22.000Z` | `2026-11-23` |
+| `2026-11-23T19:04:22+08:00` | `2026-11-23` |
+| `2026-11-23T01:00:00+08:00` | `2026-11-22` |
+
+#### Scenario: Missing or unparseable published timestamp
+- **GIVEN** an Atom entry with `updated` present but `published` missing or unparseable
+- **WHEN** the fetcher processes the feed entries
+- **THEN** the entry is excluded from the returned list and `updated` or current time is NOT substituted
+
+#### Scenario: Missing or invalid required fields
+- **GIVEN** an Atom entry missing `title` or `link.href`, or containing an invalid URL or cover URL
+- **WHEN** the fetcher or model validates `Article`
+- **THEN** invalid entries are excluded without crashing valid entries in the same feed, and direct invalid `Article` instantiation raises `ValidationError`
+
+#### Scenario: Missing optional categories and tags
+- **GIVEN** an Atom entry with valid `title`, `link.href`, `cover`, and `published`, and no `category` elements
+- **WHEN** the fetcher builds the `Article`
+- **THEN** `categories` and `tags` both default to `[]`
+
+
+<!-- @trace
+source: fetch-latest-articles
+updated: 2026-12-03
+code:
+  - pyproject.toml
+  - src/github_profile/fetchers/__init__.py
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/models/__init__.py
+  - src/github_profile/models/article.py
+  - tests/fixtures/atom_sample.xml
+  - uv.lock
+tests:
+  - tests/test_article_model.py
+  - tests/test_atom_fetcher.py
+-->
+
+---
+### Requirement: Classify categories and tags by Atom category scheme
+The fetcher SHALL classify each `<category>` element using its `scheme` URL path rather than guessing from `term` text: `scheme` paths containing `/categories/` map to `categories`, `scheme` paths containing `/tags/` map to `tags`, and any `<category>` with a missing or unrecognized `scheme` SHALL be ignored. Both `categories` and `tags` SHALL be deduplicated while preserving first-seen order.
+
+#### Scenario: Extract categories and tags from Atom schemes
+- **GIVEN** an Atom entry with `<category>` elements carrying `/categories/` and `/tags/` schemes
+- **WHEN** the fetcher extracts metadata
+- **THEN** terms are placed into `categories` and `tags` respectively without cross-contamination
+
+##### Example: Scheme-based classification
+- **GIVEN** an entry with categories `(term="Backend", scheme="https://forgetfulengineer.github.io/categories/Backend/")`, `(term="PHP", scheme="https://forgetfulengineer.github.io/categories/Backend/PHP/")`, and `(term="php", scheme="https://forgetfulengineer.github.io/tags/php/")`
+- **WHEN** the entry is parsed
+- **THEN** `categories` is `["Backend", "PHP"]` and `tags` is `["php"]`
+
+#### Scenario: Ignore category with missing or unexpected scheme
+- **GIVEN** an Atom entry containing `<category term="Featured" scheme="https://example.com/topics/featured/"/>` and `<category term="Uncategorized"/>` (no `scheme`)
+- **WHEN** the entry is parsed
+- **THEN** both elements are ignored and appear in neither `categories` nor `tags`
+
+#### Scenario: Deduplicate repeated terms within categories or tags
+- **GIVEN** an Atom entry containing duplicate `<category>` terms under `/tags/`
+- **WHEN** the entry is parsed
+- **THEN** `tags` contains each unique term once in first-seen order
+
+
+<!-- @trace
+source: fetch-latest-articles
+updated: 2026-12-03
+code:
+  - pyproject.toml
+  - src/github_profile/fetchers/__init__.py
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/models/__init__.py
+  - src/github_profile/models/article.py
+  - tests/fixtures/atom_sample.xml
+  - uv.lock
+tests:
+  - tests/test_article_model.py
+  - tests/test_atom_fetcher.py
+-->
+
+---
+### Requirement: Sort, deduplicate, and limit latest articles
+The fetcher SHALL deduplicate valid entries by normalized `url`, sort them internally by full parsed UTC `published` `datetime` in descending order (newest first, preserving intra-day ordering) before converting `published` to `date`, and return at most 5 `Article` instances without performing JSON storage, README rendering, or Git operations.
+
+#### Scenario: Return at most 5 articles sorted by published descending
+- **GIVEN** a valid Atom feed containing 7 distinct entries with varying `published` and `updated` timestamps
+- **WHEN** the fetcher processes the feed
+- **THEN** it returns exactly 5 `Article` instances ordered from newest `published` to oldest `published`, ignoring `updated` for ordering
+
+##### Example: Latest 5 selection
+- **GIVEN** 7 entries published on `Nov 01`, `Nov 05`, `Nov 03`, `Nov 10`, `Nov 08`, `Nov 12`, and `Nov 02` (even if `Nov 01` has `updated` of `Nov 20`)
+- **WHEN** the fetcher returns the latest articles
+- **THEN** the returned list contains `[Nov 12, Nov 10, Nov 08, Nov 05, Nov 03]`
+
+#### Scenario: Deduplicate entries sharing the same URL
+- **GIVEN** a feed containing two entries with the same normalized `url`
+- **WHEN** the fetcher deduplicates the entries
+- **THEN** only the newest `Article` for that URL appears in the output
+
+#### Scenario: Fewer than 5 valid entries in feed
+- **GIVEN** a valid Atom feed containing only 2 valid entries
+- **WHEN** the fetcher processes the feed
+- **THEN** it returns those 2 `Article` instances sorted by `published` descending
+
+
+<!-- @trace
+source: fetch-latest-articles
+updated: 2026-12-03
+code:
+  - pyproject.toml
+  - src/github_profile/fetchers/__init__.py
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/models/__init__.py
+  - src/github_profile/models/article.py
+  - tests/fixtures/atom_sample.xml
+  - uv.lock
+tests:
+  - tests/test_article_model.py
+  - tests/test_atom_fetcher.py
+-->
+
+---
+### Requirement: Resolve and verify article cover image
+For each of the selected top-5 articles (after sorting and deduplication), the fetcher SHALL derive the candidate cover URL as `https://forgetfulengineer.github.io/gallery/covers/<slug>.webp` where `<slug>` is the final non-empty path segment of `url`, verify loadability via `httpx` (`HEAD` with redirects followed, falling back to streaming `GET` on `405`), retry transient failures (timeouts, transport errors, `5xx`, `429`) up to 3 total attempts, and fall back to `https://forgetfulengineer.github.io/img/og_image.png` immediately on `404`/`410` or empty slug or after 3 failed attempts.
+
+#### Scenario: Cover image loads successfully via HEAD
+- **GIVEN** an article URL `https://forgetfulengineer.github.io/Backend/Linux/Understanding-Data-Redirection/` and a `200 OK` `HEAD` response for `https://forgetfulengineer.github.io/gallery/covers/Understanding-Data-Redirection.webp`
+- **WHEN** the fetcher resolves `cover`
+- **THEN** `cover` is set to `https://forgetfulengineer.github.io/gallery/covers/Understanding-Data-Redirection.webp`
+
+#### Scenario: Cover image HEAD returns 405 and GET succeeds
+- **GIVEN** a `405 Method Not Allowed` `HEAD` response followed by a `200 OK` streaming `GET` response for the candidate cover URL
+- **WHEN** the fetcher resolves `cover`
+- **THEN** `cover` is set to the candidate `.webp` URL
+
+#### Scenario: Cover image returns 404 without unnecessary retries
+- **GIVEN** a `404 Not Found` response for the candidate cover URL
+- **WHEN** the fetcher resolves `cover`
+- **THEN** the fetcher falls back immediately to `https://forgetfulengineer.github.io/img/og_image.png` on the first attempt without retrying 3 times
+
+#### Scenario: Cover image retries transient errors up to 3 times
+- **GIVEN** transient failures (such as timeout or `503`) on the first 2 attempts
+- **WHEN** the 3rd attempt returns `200 OK`
+- **THEN** `cover` is set to the candidate `.webp` URL
+
+#### Scenario: Cover image falls back after 3 failed attempts
+- **GIVEN** transient failures on all 3 attempts for the candidate cover URL
+- **WHEN** the fetcher resolves `cover`
+- **THEN** `cover` falls back to `https://forgetfulengineer.github.io/img/og_image.png` without failing the article fetch
+
+<!-- @trace
+source: fetch-latest-articles
+updated: 2026-12-03
+code:
+  - pyproject.toml
+  - src/github_profile/fetchers/__init__.py
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/models/__init__.py
+  - src/github_profile/models/article.py
+  - tests/fixtures/atom_sample.xml
+  - uv.lock
+tests:
+  - tests/test_article_model.py
+  - tests/test_atom_fetcher.py
+-->

@@ -1,0 +1,477 @@
+# ruff: noqa: E501
+import httpx
+import pytest
+
+from github_profile.fetchers.atom import FeedParseError, fetch_latest_articles
+from github_profile.models.article import Article
+
+MINIMAL_ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Test Post</title>
+    <link href="https://forgetfulengineer.github.io/test-post/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+  </entry>
+</feed>
+"""
+
+
+def _mock_client(handler: httpx.MockTransport) -> httpx.Client:
+    return httpx.Client(transport=handler)
+
+
+# spectra-scenario: fetch-latest-articles / Successful HTTP 200 fetch and parse
+def test_fetch_latest_articles_http_200_success() -> None:
+    """Verify HTTP 200 Atom XML is fetched, parsed, and returned as Article list."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=MINIMAL_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert isinstance(articles[0], Article)
+    assert articles[0].title == "Test Post"
+    assert str(articles[0].url) == "https://forgetfulengineer.github.io/test-post/"
+
+
+# spectra-scenario: fetch-latest-articles / HTTP error response
+@pytest.mark.parametrize("status_code", [404, 500])
+def test_fetch_latest_articles_http_error_raises(status_code: int) -> None:
+    """Verify non-2xx HTTP status raises HTTPStatusError."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(status_code, text="error")
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            fetch_latest_articles(client=client)
+
+
+# spectra-scenario: fetch-latest-articles / Request timeout or connection failure
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda req: httpx.ReadTimeout("timed out", request=req),
+        lambda req: httpx.ConnectError("connection failed", request=req),
+    ],
+)
+def test_fetch_latest_articles_transport_errors_propagate(exc_factory) -> None:
+    """Verify timeout and connection failures propagate explicitly."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc_factory(request)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.RequestError):
+            fetch_latest_articles(client=client)
+
+
+# spectra-scenario: fetch-latest-articles / Malformed or non-feed XML payload
+@pytest.mark.parametrize(
+    "payload", ["not xml at all <<<", "<html><body>Hi</body></html>"]
+)
+def test_fetch_latest_articles_malformed_feed_raises(payload: str) -> None:
+    """Verify malformed XML or non-feed payloads raise FeedParseError."""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=payload))
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_latest_articles(client=client)
+
+
+# spectra-scenario: fetch-latest-articles / Extract categories and tags from Atom schemes
+# spectra-scenario: fetch-latest-articles / Extract categories and tags from Atom schemes / Scheme-based classification
+def test_fetch_latest_articles_classifies_categories_and_tags_by_scheme() -> None:
+    """Verify categories and tags are separated strictly by category.scheme path."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>PHP Runtime</title>
+    <link href="https://forgetfulengineer.github.io/Backend/PHP/php-runtime-sapi/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+    <category term="Backend" scheme="https://forgetfulengineer.github.io/categories/Backend/"/>
+    <category term="PHP" scheme="https://forgetfulengineer.github.io/categories/Backend/PHP/"/>
+    <category term="php" scheme="https://forgetfulengineer.github.io/tags/php/"/>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert articles[0].categories == ["Backend", "PHP"]
+    assert articles[0].tags == ["php"]
+
+
+# spectra-scenario: fetch-latest-articles / Ignore category with missing or unexpected scheme
+def test_fetch_latest_articles_ignores_unexpected_or_missing_scheme() -> None:
+    """Verify categories with missing or unrecognized scheme are ignored."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Scheme Test</title>
+    <link href="https://forgetfulengineer.github.io/scheme-test/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+    <category term="Featured" scheme="https://example.com/topics/featured/"/>
+    <category term="Uncategorized"/>
+    <category term="AI" scheme="https://forgetfulengineer.github.io/categories/AI/"/>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert articles[0].categories == ["AI"]
+    assert articles[0].tags == []
+
+
+# spectra-scenario: fetch-latest-articles / Deduplicate repeated terms within categories or tags
+def test_fetch_latest_articles_deduplicates_category_and_tag_terms() -> None:
+    """Verify duplicate terms within categories or tags preserve first-seen order."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Dedup Test</title>
+    <link href="https://forgetfulengineer.github.io/dedup-test/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+    <category term="Backend" scheme="https://forgetfulengineer.github.io/categories/Backend/"/>
+    <category term="Backend" scheme="https://forgetfulengineer.github.io/categories/Backend/"/>
+    <category term="php" scheme="https://forgetfulengineer.github.io/tags/php/"/>
+    <category term="ai" scheme="https://forgetfulengineer.github.io/tags/ai/"/>
+    <category term="php" scheme="https://forgetfulengineer.github.io/tags/php/"/>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert articles[0].categories == ["Backend"]
+    assert articles[0].tags == ["php", "ai"]
+
+
+# spectra-scenario: fetch-latest-articles / Missing or unparseable published timestamp
+def test_fetch_latest_articles_excludes_missing_or_unparseable_published() -> None:
+    """Verify entries without valid published are excluded even if updated exists."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>No Published</title>
+    <link href="https://forgetfulengineer.github.io/no-pub/"/>
+    <updated>2026-11-25T10:00:00Z</updated>
+  </entry>
+  <entry>
+    <title>Bad Published</title>
+    <link href="https://forgetfulengineer.github.io/bad-pub/"/>
+    <published>not-a-date</published>
+    <updated>2026-11-25T10:00:00Z</updated>
+  </entry>
+  <entry>
+    <title>Valid Post</title>
+    <link href="https://forgetfulengineer.github.io/valid-pub/"/>
+    <published>2026-11-20T10:00:00Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert [article.title for article in articles] == ["Valid Post"]
+
+
+# spectra-scenario: fetch-latest-articles / Return at most 5 articles sorted by published descending
+# spectra-scenario: fetch-latest-articles / Return at most 5 articles sorted by published descending / Latest 5 selection
+def test_fetch_latest_articles_sorts_by_published_desc_and_limits_to_5() -> None:
+    """Verify top 5 articles are returned ordered by published descending, ignoring updated."""
+    entries_data = [
+        (
+            "Post Nov 01",
+            "https://forgetfulengineer.github.io/p1/",
+            "2026-11-01T10:00:00Z",
+            "2026-11-20T10:00:00Z",
+        ),
+        (
+            "Post Nov 05",
+            "https://forgetfulengineer.github.io/p5/",
+            "2026-11-05T10:00:00Z",
+            "2026-11-05T10:00:00Z",
+        ),
+        (
+            "Post Nov 03",
+            "https://forgetfulengineer.github.io/p3/",
+            "2026-11-03T10:00:00Z",
+            "2026-11-03T10:00:00Z",
+        ),
+        (
+            "Post Nov 10",
+            "https://forgetfulengineer.github.io/p10/",
+            "2026-11-10T10:00:00Z",
+            "2026-11-10T10:00:00Z",
+        ),
+        (
+            "Post Nov 08",
+            "https://forgetfulengineer.github.io/p8/",
+            "2026-11-08T10:00:00Z",
+            "2026-11-08T10:00:00Z",
+        ),
+        (
+            "Post Nov 12",
+            "https://forgetfulengineer.github.io/p12/",
+            "2026-11-12T10:00:00Z",
+            "2026-11-12T10:00:00Z",
+        ),
+        (
+            "Post Nov 02",
+            "https://forgetfulengineer.github.io/p2/",
+            "2026-11-02T10:00:00Z",
+            "2026-11-02T10:00:00Z",
+        ),
+    ]
+    entries_xml = "\n".join(
+        f"""  <entry>
+    <title>{title}</title>
+    <link href="{url}"/>
+    <published>{pub}</published>
+    <updated>{upd}</updated>
+  </entry>"""
+        for title, url, pub, upd in entries_data
+    )
+    xml = f'<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>T</title>{entries_xml}</feed>'
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert [article.title for article in articles] == [
+        "Post Nov 12",
+        "Post Nov 10",
+        "Post Nov 08",
+        "Post Nov 05",
+        "Post Nov 03",
+    ]
+
+
+# spectra-scenario: fetch-latest-articles / Deduplicate entries sharing the same URL
+def test_fetch_latest_articles_deduplicates_by_url() -> None:
+    """Verify duplicate entries sharing the same URL appear only once."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Duplicate Older</title>
+    <link href="https://forgetfulengineer.github.io/same-post/"/>
+    <published>2026-11-01T10:00:00Z</published>
+  </entry>
+  <entry>
+    <title>Duplicate Newer</title>
+    <link href="https://forgetfulengineer.github.io/same-post/"/>
+    <published>2026-11-05T10:00:00Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "Duplicate Newer"
+
+
+# spectra-scenario: fetch-latest-articles / Fewer than 5 valid entries in feed
+def test_fetch_latest_articles_returns_fewer_than_5_when_feed_smaller() -> None:
+    """Verify feeds with fewer than 5 valid entries return all valid entries sorted."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Older</title>
+    <link href="https://forgetfulengineer.github.io/older/"/>
+    <published>2026-11-01T10:00:00Z</published>
+  </entry>
+  <entry>
+    <title>Newer</title>
+    <link href="https://forgetfulengineer.github.io/newer/"/>
+    <published>2026-11-10T10:00:00Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert [article.title for article in articles] == ["Newer", "Older"]
+
+
+def test_fetch_latest_articles_from_representative_fixture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify end-to-end Atom parsing using the representative fixture without network."""
+    from datetime import date
+    from pathlib import Path
+
+    fixture_path = Path(__file__).parent / "fixtures" / "atom_sample.xml"
+    fixture_xml = fixture_path.read_text(encoding="utf-8")
+    checked_cover_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(200, text=fixture_xml)
+        checked_cover_urls.append(str(request.url))
+        if str(request.url).endswith("ai-agent-skills-guide.webp"):
+            return httpx.Response(404)
+        return httpx.Response(200)
+
+    transport = httpx.MockTransport(handler)
+
+    original_client = httpx.Client
+    monkeypatch.setattr(
+        httpx,
+        "Client",
+        lambda **kwargs: original_client(transport=transport, **kwargs),
+    )
+
+    articles = fetch_latest_articles()
+
+    assert len(articles) == 5
+    assert len(checked_cover_urls) == 5
+    assert [article.title for article in articles] == [
+        "【PHP】執行環境與 SAPI",
+        "【AI】agent skills 安裝、管理、應用",
+        "【PHP】重大資安漏洞：PHP2Shell",
+        "移除 Git Repository",
+        "uv CI 實戰",
+    ]
+    assert articles[0].published == date(2026, 11, 23)
+    assert type(articles[0].published) is date
+    assert (
+        str(articles[0].cover)
+        == "https://forgetfulengineer.github.io/gallery/covers/php-runtime-sapi.webp"
+    )
+    assert (
+        str(articles[1].cover) == "https://forgetfulengineer.github.io/img/og_image.png"
+    )
+    assert articles[0].categories == ["Backend", "PHP"]
+    assert articles[0].tags == ["php", "sapi"]
+    assert articles[1].tags == ["ai"]
+    assert articles[2].published == date(2026, 10, 28)
+    assert articles[3].categories == []
+    assert articles[3].tags == []
+
+
+# spectra-scenario: fetch-latest-articles / Cover image loads successfully via HEAD
+def test_fetch_latest_articles_resolves_cover_via_head() -> None:
+    """Verify candidate .webp cover URL is kept when HEAD returns 200."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Redirection</title>
+    <link href="https://forgetfulengineer.github.io/Backend/Linux/Understanding-Data-Redirection/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+  </entry>
+</feed>
+"""
+    expected_cover = "https://forgetfulengineer.github.io/gallery/covers/Understanding-Data-Redirection.webp"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(200, text=xml)
+        if request.method == "HEAD" and str(request.url) == expected_cover:
+            return httpx.Response(200)
+        return httpx.Response(404)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert str(articles[0].cover) == expected_cover
+
+
+# spectra-scenario: fetch-latest-articles / Cover image HEAD returns 405 and GET succeeds
+def test_fetch_latest_articles_cover_head_405_falls_back_to_get() -> None:
+    """Verify 405 on HEAD falls back to GET to confirm cover availability."""
+    expected_cover = "https://forgetfulengineer.github.io/gallery/covers/test-post.webp"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(200, text=MINIMAL_ATOM_XML)
+        if str(request.url) == expected_cover:
+            if request.method == "HEAD":
+                return httpx.Response(405)
+            if request.method == "GET":
+                return httpx.Response(200)
+        return httpx.Response(404)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert str(articles[0].cover) == expected_cover
+
+
+# spectra-scenario: fetch-latest-articles / Cover image returns 404 without unnecessary retries
+def test_fetch_latest_articles_cover_404_falls_back_without_retrying() -> None:
+    """Verify 404 cover falls back to og_image.png immediately without 3 retries."""
+    cover_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cover_attempts
+        if request.url == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(200, text=MINIMAL_ATOM_XML)
+        cover_attempts += 1
+        return httpx.Response(404)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert cover_attempts == 1
+    assert (
+        str(articles[0].cover) == "https://forgetfulengineer.github.io/img/og_image.png"
+    )
+
+
+# spectra-scenario: fetch-latest-articles / Cover image retries transient errors up to 3 times
+def test_fetch_latest_articles_cover_retries_transient_errors_and_succeeds() -> None:
+    """Verify transient cover errors retry up to 3 total attempts and succeed."""
+    expected_cover = "https://forgetfulengineer.github.io/gallery/covers/test-post.webp"
+    cover_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cover_attempts
+        if request.url == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(200, text=MINIMAL_ATOM_XML)
+        cover_attempts += 1
+        if cover_attempts < 3:
+            return httpx.Response(503)
+        return httpx.Response(200)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert cover_attempts == 3
+    assert str(articles[0].cover) == expected_cover
+
+
+# spectra-scenario: fetch-latest-articles / Cover image falls back after 3 failed attempts
+def test_fetch_latest_articles_cover_falls_back_after_3_failed_attempts() -> None:
+    """Verify cover falls back to og_image.png after 3 failed transient attempts."""
+    cover_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cover_attempts
+        if request.url == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(200, text=MINIMAL_ATOM_XML)
+        cover_attempts += 1
+        raise httpx.ReadTimeout("timeout", request=request)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert cover_attempts == 3
+    assert (
+        str(articles[0].cover) == "https://forgetfulengineer.github.io/img/og_image.png"
+    )

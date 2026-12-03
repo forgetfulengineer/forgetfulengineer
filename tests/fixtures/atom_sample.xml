@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <author>
+    <name>健忘工程師</name>
+    <email>thatforgetfulengineer@gmail.com</email>
+  </author>
+  <generator uri="https://hexo.io/">Hexo</generator>
+  <id>https://forgetfulengineer.github.io/</id>
+  <link href="https://forgetfulengineer.github.io/" rel="alternate"/>
+  <link href="https://forgetfulengineer.github.io/atom.xml" rel="self"/>
+  <title>健忘工程師</title>
+  <updated>2026-11-23T11:04:22.000Z</updated>
+
+  <entry>
+    <author><name>健忘工程師</name></author>
+    <category term="Backend" scheme="https://forgetfulengineer.github.io/categories/Backend/"/>
+    <category term="PHP" scheme="https://forgetfulengineer.github.io/categories/Backend/PHP/"/>
+    <category term="php" scheme="https://forgetfulengineer.github.io/tags/php/"/>
+    <category term="sapi" scheme="https://forgetfulengineer.github.io/tags/sapi/"/>
+    <category term="Featured" scheme="https://forgetfulengineer.github.io/topics/featured/"/>
+    <category term="Uncategorized"/>
+    <id>https://forgetfulengineer.github.io/Backend/PHP/php-runtime-sapi/</id>
+    <link href="https://forgetfulengineer.github.io/Backend/PHP/php-runtime-sapi/"/>
+    <published>2026-11-23T19:04:22+08:00</published>
+    <updated>2026-11-23T11:04:22.000Z</updated>
+    <summary>PHP Runtime summary</summary>
+    <title>【PHP】執行環境與 SAPI</title>
+  </entry>
+
+  <entry>
+    <category term="AI" scheme="https://forgetfulengineer.github.io/categories/AI/"/>
+    <category term="ai" scheme="https://forgetfulengineer.github.io/tags/ai/"/>
+    <category term="ai" scheme="https://forgetfulengineer.github.io/tags/ai/"/>
+    <link href="https://forgetfulengineer.github.io/AI/ai-agent-skills-guide/"/>
+    <published>2026-11-12T01:34:57.000Z</published>
+    <updated>2026-11-12T01:34:57.000Z</updated>
+    <title>【AI】agent skills 安裝、管理、應用</title>
+  </entry>
+
+  <entry>
+    <category term="Backend" scheme="https://forgetfulengineer.github.io/categories/Backend/"/>
+    <category term="security" scheme="https://forgetfulengineer.github.io/tags/security/"/>
+    <link href="https://forgetfulengineer.github.io/Backend/PHP/php2shell/"/>
+    <published>2026-10-27T21:58:16-05:00</published>
+    <updated>2026-10-28T02:58:16.000Z</updated>
+    <title>【PHP】重大資安漏洞：PHP2Shell</title>
+  </entry>
+
+  <entry>
+    <link href="https://forgetfulengineer.github.io/Other/Git/reset-repo/"/>
+    <published>2026-10-20T02:08:02.000Z</published>
+    <updated>2026-10-20T02:08:02.000Z</updated>
+    <title>移除 Git Repository</title>
+  </entry>
+
+  <entry>
+    <category term="DevOps" scheme="https://forgetfulengineer.github.io/categories/DevOps/"/>
+    <category term="ci" scheme="https://forgetfulengineer.github.io/tags/ci/"/>
+    <link href="https://forgetfulengineer.github.io/DevOps/uv-ci/"/>
+    <published>2026-10-15T08:00:00.000Z</published>
+    <updated>2026-10-15T08:00:00.000Z</updated>
+    <title>uv CI 實戰</title>
+  </entry>
+
+  <entry>
+    <link href="https://forgetfulengineer.github.io/Other/Git/reset-repo/"/>
+    <published>2026-10-10T02:08:02.000Z</published>
+    <title>移除 Git Repository（舊版重複）</title>
+  </entry>
+
+  <entry>
+    <link href="https://forgetfulengineer.github.io/older-post/"/>
+    <published>2026-10-01T00:00:00.000Z</published>
+    <updated>2026-11-30T00:00:00.000Z</updated>
+    <title>較舊文章（updated 較新）</title>
+  </entry>
+
+  <entry>
+    <link href="https://forgetfulengineer.github.io/missing-published/"/>
+    <updated>2026-11-29T00:00:00.000Z</updated>
+    <title>缺少 published 的文章</title>
+  </entry>
+
+  <entry>
+    <link href="not-a-url"/>
+    <published>2026-11-28T00:00:00.000Z</published>
+    <title>無效 URL 的文章</title>
+  </entry>
+</feed>
