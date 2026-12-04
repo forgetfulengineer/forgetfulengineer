@@ -7,12 +7,27 @@ Fetches, parses, normalizes, validates, deduplicates, resolves cover images, and
 ## Requirements
 
 ### Requirement: Fetch Atom feed over HTTP
-The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to `https://forgetfulengineer.github.io/atom.xml`) using `httpx`, accepting an optional injected `httpx.Client` for reuse and testability, and SHALL raise an explicit error on HTTP errors, timeouts, connection failures, or unparseable feed payloads so downstream callers never mistake a failed fetch for an empty feed.
+The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to `https://forgetfulengineer.github.io/atom.xml`) using `httpx` with HTTP redirects followed (`follow_redirects=True`), accepting an optional injected `httpx.Client` for reuse and testability. The fetcher SHALL pass raw response bytes (`response.content`) together with normalized `response_headers` carrying an absolute `content-location` base URI to `feedparser.parse` so non-XML payloads are never interpreted as file paths or URLs, XML encoding declarations are honored, and relative entry `<link>` values resolve against the final response URL. The fetcher SHALL raise an explicit error on HTTP errors, timeouts, connection failures, or unparseable feed payloads—including when `feedparser` flags `bozo` or lacks `version` and entry validation yields zero valid entries—so downstream callers never mistake a failed fetch for an empty feed.
 
 #### Scenario: Successful HTTP 200 fetch and parse
 - **GIVEN** an HTTP client returning `200 OK` with a valid Atom XML payload
 - **WHEN** the Atom fetcher runs
 - **THEN** the response body is parsed via `feedparser` and returned as validated `Article` instances
+
+#### Scenario: HTTP redirect response followed
+- **GIVEN** an HTTP client returning a `301` or `302` redirect from the feed URL to a target URL that returns `200 OK` with a valid Atom XML payload
+- **WHEN** the Atom fetcher runs
+- **THEN** the fetcher follows the redirect and returns the parsed `Article` instances from the target response
+
+#### Scenario: Non-UTF-8 XML decoded via XML declaration
+- **GIVEN** an HTTP client returning `200 OK` with raw XML bytes declaring a non-UTF-8 encoding (such as `iso-8859-1`) and no charset in the HTTP `Content-Type` header
+- **WHEN** the Atom fetcher runs
+- **THEN** `feedparser` decodes the bytes using the XML encoding declaration and returns validated `Article` instances without mojibake
+
+#### Scenario: Relative entry link resolved against final response URL
+- **GIVEN** an HTTP client returning `200 OK` for `https://forgetfulengineer.github.io/atom.xml` with an Atom entry containing a relative `<link href="/posts/hello/"/>` and no `xml:base`
+- **WHEN** the Atom fetcher runs
+- **THEN** the resolved `Article.url` is `https://forgetfulengineer.github.io/posts/hello/`
 
 #### Scenario: HTTP error response
 - **GIVEN** an HTTP client returning a non-2xx status code (such as `404` or `500`)
@@ -25,24 +40,28 @@ The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to 
 - **THEN** the fetcher propagates or wraps the transport error explicitly
 
 #### Scenario: Malformed or non-feed XML payload
-- **GIVEN** an HTTP client returning `200 OK` with invalid XML or non-Atom/non-RSS content where `feedparser` flags a fatal `bozo` error and yields no valid feed entries
+- **GIVEN** an HTTP client returning `200 OK` with invalid XML, non-`<`-prefixed plain text, or non-Atom/non-RSS content where `feedparser` flags a fatal `bozo` error or lacks `version` and yields no valid feed entries
 - **WHEN** the Atom fetcher runs
-- **THEN** the fetcher raises a feed parsing error
+- **THEN** the fetcher raises `FeedParseError` without attempting external URL or local file reads
+
+#### Scenario: Bozo or versionless feed with only invalid entries
+- **GIVEN** an HTTP client returning `200 OK` with malformed XML where `feedparser` flags `bozo` (or lacks `version`) and salvages one or more incomplete `<entry>` elements that all fail `_parse_entry` validation
+- **WHEN** the Atom fetcher runs
+- **THEN** the fetcher raises `FeedParseError` instead of returning an empty list
+
+#### Scenario: Valid empty Atom feed returns empty list
+- **GIVEN** an HTTP client returning `200 OK` with a well-formed Atom `<feed>` document (`bozo` is false and `version` is present) containing zero `<entry>` elements
+- **WHEN** the Atom fetcher runs
+- **THEN** the fetcher returns `[]`
 
 
 <!-- @trace
-source: fetch-latest-articles
-updated: 2026-12-03
+source: fix-atom-feed-fetching
+updated: 2026-12-04
 code:
-  - pyproject.toml
-  - src/github_profile/fetchers/__init__.py
   - src/github_profile/fetchers/atom.py
-  - src/github_profile/models/__init__.py
-  - src/github_profile/models/article.py
   - tests/fixtures/atom_sample.xml
-  - uv.lock
 tests:
-  - tests/test_article_model.py
   - tests/test_atom_fetcher.py
 -->
 

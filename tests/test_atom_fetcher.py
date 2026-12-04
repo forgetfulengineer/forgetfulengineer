@@ -475,3 +475,130 @@ def test_fetch_latest_articles_cover_falls_back_after_3_failed_attempts() -> Non
     assert (
         str(articles[0].cover) == "https://forgetfulengineer.github.io/img/og_image.png"
     )
+
+
+# spectra-scenario: fetch-latest-articles / HTTP redirect response followed
+def test_fetch_latest_articles_follows_http_redirects() -> None:
+    """Verify 3xx redirect responses are followed to fetch and parse the target Atom feed."""
+    redirect_target = "https://cdn.forgetfulengineer.github.io/atom.xml"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(301, headers={"Location": redirect_target})
+        if str(request.url) == redirect_target:
+            return httpx.Response(200, text=MINIMAL_ATOM_XML)
+        return httpx.Response(404)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "Test Post"
+
+
+# spectra-scenario: fetch-latest-articles / Non-UTF-8 XML decoded via XML declaration
+def test_fetch_latest_articles_decodes_non_utf8_xml_declaration() -> None:
+    """Verify raw bytes without HTTP charset header decode via XML encoding declaration."""
+    xml_bytes = (
+        '<?xml version="1.0" encoding="iso-8859-1"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<title>Test Feed</title>"
+        "<entry>"
+        "<title>Caf\xe9 Notes</title>"
+        '<link href="https://forgetfulengineer.github.io/cafe-notes/"/>'
+        "<published>2026-11-23T11:04:22.000Z</published>"
+        "</entry>"
+        "</feed>"
+    ).encode("iso-8859-1")
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, content=xml_bytes)
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "Café Notes"
+
+
+# spectra-scenario: fetch-latest-articles / Relative entry link resolved against final response URL
+def test_fetch_latest_articles_resolves_relative_link_against_response_url() -> None:
+    """Verify relative entry link without xml:base resolves against final response URL."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Relative Post</title>
+    <link href="/posts/hello/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert str(articles[0].url) == "https://forgetfulengineer.github.io/posts/hello/"
+
+
+# spectra-scenario: fetch-latest-articles / Malformed or non-feed XML payload
+def test_fetch_latest_articles_plain_text_not_treated_as_path_or_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-'<' plain text is passed as bytes and raises FeedParseError without external I/O."""
+    import feedparser
+
+    original_parse = feedparser.parse
+    seen_inputs: list[object] = []
+
+    def spy_parse(url_file_stream_or_string, *args, **kwargs):
+        seen_inputs.append(url_file_stream_or_string)
+        return original_parse(url_file_stream_or_string, *args, **kwargs)
+
+    monkeypatch.setattr(feedparser, "parse", spy_parse)
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200, content=b"https://example.com/should-not-fetch"
+        )
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_latest_articles(client=client)
+
+    assert len(seen_inputs) == 1
+    assert isinstance(seen_inputs[0], bytes)
+
+
+# spectra-scenario: fetch-latest-articles / Bozo or versionless feed with only invalid entries
+def test_fetch_latest_articles_bozo_with_only_invalid_entries_raises() -> None:
+    """Verify bozo feed yielding only invalid entries raises FeedParseError instead of []."""
+    broken_xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Broken Entry Missing Published And Unclosed</title>
+    <link href="not-a-valid-url"/>
+  </entry>
+"""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=broken_xml)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_latest_articles(client=client)
+
+
+# spectra-scenario: fetch-latest-articles / Valid empty Atom feed returns empty list
+def test_fetch_latest_articles_valid_empty_feed_returns_empty_list() -> None:
+    """Verify well-formed Atom feed with zero entries returns []."""
+    empty_xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Empty Feed</title>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=empty_xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert articles == []

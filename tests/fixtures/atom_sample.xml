@@ -82,7 +82,7 @@
   </entry>
 
   <entry>
-    <link href="not-a-url"/>
+    <link href="http://[invalid"/>
     <published>2026-11-28T00:00:00.000Z</published>
     <title>無效 URL 的文章</title>
   </entry>

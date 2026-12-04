@@ -1,7 +1,7 @@
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import feedparser
 import httpx
@@ -168,6 +168,21 @@ def _resolve_cover_url(
     return FALLBACK_COVER_URL
 
 
+def _build_feed_response_headers(response: httpx.Response) -> dict[str, str]:
+    """Build normalized response headers with an absolute content-location base URI."""
+    headers: dict[str, str] = {}
+    content_type = response.headers.get("content-type")
+    if content_type:
+        headers["content-type"] = content_type
+
+    final_url = str(response.url)
+    raw_content_location = response.headers.get("content-location", "").strip()
+    headers["content-location"] = (
+        urljoin(final_url, raw_content_location) if raw_content_location else final_url
+    )
+    return headers
+
+
 def _fetch_and_build_articles(
     feed_url: str,
     *,
@@ -175,22 +190,29 @@ def _fetch_and_build_articles(
     limit: int,
 ) -> list[Article]:
     """Fetch Atom XML, sort/deduplicate entries, and resolve covers for top entries."""
-    response = client.get(feed_url)
+    response = client.get(feed_url, follow_redirects=True)
     response.raise_for_status()
-    parsed = feedparser.parse(response.text)
-
-    if (parsed.bozo and not parsed.entries) or (
-        not parsed.get("version") and not parsed.entries
-    ):
-        raise FeedParseError(
-            f"Failed to parse Atom feed from {feed_url}: {parsed.get('bozo_exception')}"
-        )
+    parsed = feedparser.parse(
+        response.content,
+        response_headers=_build_feed_response_headers(response),
+    )
 
     entries: list[_ParsedEntry] = []
     for raw_entry in parsed.entries:
         parsed_entry = _parse_entry(raw_entry)
         if parsed_entry is not None:
             entries.append(parsed_entry)
+
+    is_non_xml_content_type = isinstance(
+        parsed.get("bozo_exception"), feedparser.NonXMLContentType
+    )
+    has_parse_error = (parsed.bozo and not is_non_xml_content_type) or not parsed.get(
+        "version"
+    )
+    if has_parse_error and not entries:
+        raise FeedParseError(
+            f"Failed to parse Atom feed from {feed_url}: {parsed.get('bozo_exception')}"
+        )
 
     entries.sort(key=lambda item: item.published_at, reverse=True)
 
