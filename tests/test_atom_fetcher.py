@@ -477,6 +477,49 @@ def test_fetch_latest_articles_cover_falls_back_after_3_failed_attempts() -> Non
     )
 
 
+# spectra-scenario: fetch-latest-articles / Unfollowed 3xx cover response retries and falls back
+def test_fetch_latest_articles_cover_unfollowed_3xx_retries_and_falls_back() -> None:
+    """Verify 3xx without Location retries up to 3 attempts and falls back to og_image.png."""
+    cover_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cover_attempts
+        if request.url == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(200, text=MINIMAL_ATOM_XML)
+        cover_attempts += 1
+        return httpx.Response(302)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert cover_attempts == 3
+    assert (
+        str(articles[0].cover) == "https://forgetfulengineer.github.io/img/og_image.png"
+    )
+
+
+# spectra-scenario: fetch-latest-articles / Unfollowed 3xx cover response recovers on retry
+def test_fetch_latest_articles_cover_unfollowed_3xx_recovers_on_retry() -> None:
+    """Verify 3xx without Location retries and keeps candidate cover when retry returns 200."""
+    expected_cover = "https://forgetfulengineer.github.io/gallery/covers/test-post.webp"
+    cover_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal cover_attempts
+        if request.url == "https://forgetfulengineer.github.io/atom.xml":
+            return httpx.Response(200, text=MINIMAL_ATOM_XML)
+        cover_attempts += 1
+        if cover_attempts == 1:
+            return httpx.Response(302)
+        return httpx.Response(200)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert cover_attempts == 2
+    assert str(articles[0].cover) == expected_cover
+
+
 # spectra-scenario: fetch-latest-articles / HTTP redirect response followed
 def test_fetch_latest_articles_follows_http_redirects() -> None:
     """Verify 3xx redirect responses are followed to fetch and parse the target Atom feed."""

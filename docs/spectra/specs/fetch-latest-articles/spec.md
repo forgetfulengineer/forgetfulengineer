@@ -197,7 +197,7 @@ tests:
 
 ---
 ### Requirement: Resolve and verify article cover image
-For each of the selected top-5 articles (after sorting and deduplication), the fetcher SHALL derive the candidate cover URL as `https://forgetfulengineer.github.io/gallery/covers/<slug>.webp` where `<slug>` is the final non-empty path segment of `url`, verify loadability via `httpx` (`HEAD` with redirects followed, falling back to streaming `GET` on `405`), retry transient failures (timeouts, transport errors, `5xx`, `429`) up to 3 total attempts, and fall back to `https://forgetfulengineer.github.io/img/og_image.png` immediately on `404`/`410` or empty slug or after 3 failed attempts.
+For each of the selected top-5 articles (after sorting and deduplication), the fetcher SHALL derive the candidate cover URL as `https://forgetfulengineer.github.io/gallery/covers/<slug>.webp` where `<slug>` is the final non-empty path segment of `url`, verify loadability via `httpx` (`HEAD` with redirects followed, falling back to streaming `GET` on `405`), treat only HTTP `2xx` (`200 <= status_code < 300`) responses as valid cover availability, retry transient failures and unfollowed `3xx` responses (timeouts, transport errors, `5xx`, `429`, `3xx`) up to 3 total attempts, and fall back to `https://forgetfulengineer.github.io/img/og_image.png` immediately on `404`/`410` (or other non-`429` `4xx`) or empty slug or after 3 failed attempts.
 
 #### Scenario: Cover image loads successfully via HEAD
 - **GIVEN** an article URL `https://forgetfulengineer.github.io/Backend/Linux/Understanding-Data-Redirection/` and a `200 OK` `HEAD` response for `https://forgetfulengineer.github.io/gallery/covers/Understanding-Data-Redirection.webp`
@@ -224,18 +224,21 @@ For each of the selected top-5 articles (after sorting and deduplication), the f
 - **WHEN** the fetcher resolves `cover`
 - **THEN** `cover` falls back to `https://forgetfulengineer.github.io/img/og_image.png` without failing the article fetch
 
+#### Scenario: Unfollowed 3xx cover response retries and falls back
+- **GIVEN** a candidate cover URL returning `302 Found` without a `Location` header on all 3 attempts
+- **WHEN** the fetcher resolves `cover`
+- **THEN** the fetcher does NOT accept the `3xx` response as valid, retries up to 3 total attempts, and falls back to `https://forgetfulengineer.github.io/img/og_image.png`
+
+#### Scenario: Unfollowed 3xx cover response recovers on retry
+- **GIVEN** a candidate cover URL returning `302 Found` without a `Location` header on the first attempt and `200 OK` on the retry attempt
+- **WHEN** the fetcher resolves `cover`
+- **THEN** the fetcher retries and sets `cover` to the candidate `.webp` URL
+
 <!-- @trace
-source: fetch-latest-articles
-updated: 2026-12-03
+source: fix-cover-3xx-check
+updated: 2026-12-07
 code:
-  - pyproject.toml
-  - src/github_profile/fetchers/__init__.py
   - src/github_profile/fetchers/atom.py
-  - src/github_profile/models/__init__.py
-  - src/github_profile/models/article.py
-  - tests/fixtures/atom_sample.xml
-  - uv.lock
 tests:
-  - tests/test_article_model.py
   - tests/test_atom_fetcher.py
 -->

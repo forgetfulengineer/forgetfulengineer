@@ -151,7 +151,7 @@ def _resolve_cover_url(
             )
             continue
 
-        if 200 <= status_code < 400:
+        if 200 <= status_code < 300:
             return candidate_url
         if status_code in (404, 410) or (
             400 <= status_code < 500 and status_code != 429
