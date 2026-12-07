@@ -564,6 +564,69 @@ def test_fetch_latest_articles_decodes_non_utf8_xml_declaration() -> None:
     assert articles[0].title == "Café Notes"
 
 
+# spectra-scenario: fetch-latest-articles / UTF-8 feed without Content-Type header or XML declaration
+def test_fetch_latest_articles_decodes_utf8_without_content_type_or_xml_declaration() -> (
+    None
+):
+    """Verify UTF-8 Chinese feed without Content-Type or XML declaration decodes as UTF-8."""
+    xml_bytes = (
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<title>技術筆記</title>"
+        "<entry>"
+        "<title>深入理解 Python 非同步編程</title>"
+        '<link href="https://forgetfulengineer.github.io/python-async/"/>'
+        "<published>2026-11-23T11:04:22.000Z</published>"
+        '<category term="後端開發" scheme="https://forgetfulengineer.github.io/categories/後端開發/"/>'
+        '<category term="非同步" scheme="https://forgetfulengineer.github.io/tags/非同步/"/>'
+        "</entry>"
+        "</feed>"
+    ).encode()
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, content=xml_bytes)
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "深入理解 Python 非同步編程"
+    assert articles[0].categories == ["後端開發"]
+    assert articles[0].tags == ["非同步"]
+
+
+# spectra-scenario: fetch-latest-articles / UTF-8 feed without Content-Type header or XML declaration
+def test_fetch_latest_articles_decodes_utf8_with_blank_content_type_header() -> None:
+    """Verify whitespace-only Content-Type falls back to application/xml and decodes UTF-8."""
+    xml_bytes = (
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        "<title>技術筆記</title>"
+        "<entry>"
+        "<title>中文測試標題</title>"
+        '<link href="/posts/zh-test/"/>'
+        "<published>2026-11-23T11:04:22.000Z</published>"
+        '<category term="系統架構" scheme="https://forgetfulengineer.github.io/categories/系統架構/"/>'
+        '<category term="測試" scheme="https://forgetfulengineer.github.io/tags/測試/"/>'
+        "</entry>"
+        "</feed>"
+    ).encode()
+
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            content=xml_bytes,
+            headers={"Content-Type": "   "},
+        )
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "中文測試標題"
+    assert str(articles[0].url) == "https://forgetfulengineer.github.io/posts/zh-test/"
+    assert articles[0].categories == ["系統架構"]
+    assert articles[0].tags == ["測試"]
+
+
 # spectra-scenario: fetch-latest-articles / Relative entry link resolved against final response URL
 def test_fetch_latest_articles_resolves_relative_link_against_response_url() -> None:
     """Verify relative entry link without xml:base resolves against final response URL."""

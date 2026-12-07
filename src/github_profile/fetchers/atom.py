@@ -176,9 +176,8 @@ def _resolve_cover_url(
 def _build_feed_response_headers(response: httpx.Response) -> dict[str, str]:
     """Build normalized response headers with an absolute content-location base URI."""
     headers: dict[str, str] = {}
-    content_type = response.headers.get("content-type")
-    if content_type:
-        headers["content-type"] = content_type
+    content_type = response.headers.get("content-type", "").strip()
+    headers["content-type"] = content_type or "application/xml"
 
     final_url = str(response.url)
     raw_content_location = response.headers.get("content-location", "").strip()
