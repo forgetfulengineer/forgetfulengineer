@@ -645,3 +645,94 @@ def test_fetch_latest_articles_valid_empty_feed_returns_empty_list() -> None:
         articles = fetch_latest_articles(client=client)
 
     assert articles == []
+
+
+# spectra-scenario: fetch-latest-articles / Preserve sub-second precision for intra-second sorting and deduplication
+def test_fetch_latest_articles_sub_second_sorting_and_deduplication() -> None:
+    """Verify fractional seconds are preserved for intra-second sorting and URL deduplication."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Sub-second Precision Feed</title>
+  <entry>
+    <title>First Earlier Subsecond</title>
+    <link href="https://forgetfulengineer.github.io/posts/earlier/"/>
+    <published>2026-11-23T11:04:22.100Z</published>
+  </entry>
+  <entry>
+    <title>Older</title>
+    <link href="https://forgetfulengineer.github.io/posts/dup/"/>
+    <published>2026-11-23T11:04:22.200Z</published>
+  </entry>
+  <entry>
+    <title>Newer</title>
+    <link href="https://forgetfulengineer.github.io/posts/dup/"/>
+    <published>2026-11-23T11:04:22.800Z</published>
+  </entry>
+  <entry>
+    <title>Second Later Subsecond</title>
+    <link href="https://forgetfulengineer.github.io/posts/later/"/>
+    <published>2026-11-23T11:04:22.900Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert [a.title for a in articles] == [
+        "Second Later Subsecond",
+        "Newer",
+        "First Earlier Subsecond",
+    ]
+
+
+# spectra-scenario: fetch-latest-articles / Fallback to published_parsed for non-ISO-8601 timestamps
+def test_fetch_latest_articles_non_iso8601_published_fallback() -> None:
+    """Verify RFC 2822 published timestamps still parse via feedparser published_parsed."""
+    rss_xml = """<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0">
+  <channel>
+    <title>RFC 2822 Feed</title>
+    <item>
+      <title>RFC 2822 Post</title>
+      <link>https://forgetfulengineer.github.io/posts/rfc2822/</link>
+      <pubDate>Mon, 23 Nov 2026 11:04:22 GMT</pubDate>
+    </item>
+  </channel>
+</rss>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=rss_xml))
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "RFC 2822 Post"
+    assert articles[0].published.isoformat() == "2026-11-23"
+
+
+# spectra-scenario: fetch-latest-articles / Ignore category with malformed scheme URI
+def test_fetch_latest_articles_ignores_malformed_scheme_uri(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify malformed category scheme URI logs warning and is ignored without failing feed."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Malformed Scheme Feed</title>
+  <entry>
+    <title>Resilient Entry</title>
+    <link href="https://forgetfulengineer.github.io/posts/resilient/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+    <category term="Broken" scheme="http://[::1"/>
+    <category term="AI" scheme="https://forgetfulengineer.github.io/categories/AI/"/>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with caplog.at_level("WARNING"):
+        with _mock_client(transport) as client:
+            articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert articles[0].categories == ["AI"]
+    assert articles[0].tags == []
+    assert any("scheme" in record.message.lower() for record in caplog.records)

@@ -115,7 +115,7 @@ tests:
 
 ---
 ### Requirement: Classify categories and tags by Atom category scheme
-The fetcher SHALL classify each `<category>` element using its `scheme` URL path rather than guessing from `term` text: `scheme` paths containing `/categories/` map to `categories`, `scheme` paths containing `/tags/` map to `tags`, and any `<category>` with a missing or unrecognized `scheme` SHALL be ignored. Both `categories` and `tags` SHALL be deduplicated while preserving first-seen order.
+The fetcher SHALL classify each `<category>` element using its `scheme` URL path rather than guessing from `term` text: `scheme` paths containing `/categories/` map to `categories`, `scheme` paths containing `/tags/` map to `tags`, and any `<category>` with a missing, unrecognized, or syntactically invalid `scheme` URI (such as one raising `ValueError` during URL parsing) SHALL be ignored without aborting parsing of the entry or feed. Both `categories` and `tags` SHALL be deduplicated while preserving first-seen order.
 
 #### Scenario: Extract categories and tags from Atom schemes
 - **GIVEN** an Atom entry with `<category>` elements carrying `/categories/` and `/tags/` schemes
@@ -132,6 +132,11 @@ The fetcher SHALL classify each `<category>` element using its `scheme` URL path
 - **WHEN** the entry is parsed
 - **THEN** both elements are ignored and appear in neither `categories` nor `tags`
 
+#### Scenario: Ignore category with malformed scheme URI
+- **GIVEN** an Atom entry containing a `<category term="Broken" scheme="http://[::1"/>` alongside `<category term="AI" scheme="https://forgetfulengineer.github.io/categories/AI/"/>`
+- **WHEN** the entry is parsed
+- **THEN** the malformed category is ignored without raising an error, and `categories` is `["AI"]`
+
 #### Scenario: Deduplicate repeated terms within categories or tags
 - **GIVEN** an Atom entry containing duplicate `<category>` terms under `/tags/`
 - **WHEN** the entry is parsed
@@ -139,24 +144,17 @@ The fetcher SHALL classify each `<category>` element using its `scheme` URL path
 
 
 <!-- @trace
-source: fetch-latest-articles
-updated: 2026-12-03
+source: fix-atom-precision-and-scheme-fallback
+updated: 2026-12-07
 code:
-  - pyproject.toml
-  - src/github_profile/fetchers/__init__.py
   - src/github_profile/fetchers/atom.py
-  - src/github_profile/models/__init__.py
-  - src/github_profile/models/article.py
-  - tests/fixtures/atom_sample.xml
-  - uv.lock
 tests:
-  - tests/test_article_model.py
   - tests/test_atom_fetcher.py
 -->
 
 ---
 ### Requirement: Sort, deduplicate, and limit latest articles
-The fetcher SHALL deduplicate valid entries by normalized `url`, sort them internally by full parsed UTC `published` `datetime` in descending order (newest first, preserving intra-day ordering) before converting `published` to `date`, and return at most 5 `Article` instances without performing JSON storage, README rendering, or Git operations.
+The fetcher SHALL preserve sub-second precision when parsing ISO-8601 `published` timestamps (falling back to `feedparser`'s `published_parsed` when `published` is absent or not ISO-8601), deduplicate valid entries by normalized `url`, sort them internally by full parsed UTC `published` `datetime` in descending order (newest first, preserving intra-day and sub-second ordering) before converting `published` to `date`, and return at most 5 `Article` instances without performing JSON storage, README rendering, or Git operations.
 
 #### Scenario: Return at most 5 articles sorted by published descending
 - **GIVEN** a valid Atom feed containing 7 distinct entries with varying `published` and `updated` timestamps
@@ -167,6 +165,16 @@ The fetcher SHALL deduplicate valid entries by normalized `url`, sort them inter
 - **GIVEN** 7 entries published on `Nov 01`, `Nov 05`, `Nov 03`, `Nov 10`, `Nov 08`, `Nov 12`, and `Nov 02` (even if `Nov 01` has `updated` of `Nov 20`)
 - **WHEN** the fetcher returns the latest articles
 - **THEN** the returned list contains `[Nov 12, Nov 10, Nov 08, Nov 05, Nov 03]`
+
+#### Scenario: Preserve sub-second precision for intra-second sorting and deduplication
+- **GIVEN** a valid Atom feed containing two distinct entries published within the same second (`2026-11-23T11:04:22.100Z` appearing before `2026-11-23T11:04:22.900Z`) and two entries sharing the same normalized `url` within the same second (`2026-11-23T11:04:22.200Z` titled `"Older"` and `2026-11-23T11:04:22.800Z` titled `"Newer"`)
+- **WHEN** the fetcher processes the feed
+- **THEN** the distinct entries are ordered with `.900Z` before `.100Z`, and the deduplicated `url` retains `"Newer"`
+
+#### Scenario: Fallback to published_parsed for non-ISO-8601 timestamps
+- **GIVEN** a valid feed entry whose `published` timestamp uses a non-ISO-8601 format (such as RFC 2822 `Mon, 23 Nov 2026 11:04:22 GMT`) that `feedparser` parses into `published_parsed`
+- **WHEN** the fetcher processes the entry
+- **THEN** the fetcher falls back to `published_parsed` and includes the entry in the returned `Article` list
 
 #### Scenario: Deduplicate entries sharing the same URL
 - **GIVEN** a feed containing two entries with the same normalized `url`
@@ -180,18 +188,11 @@ The fetcher SHALL deduplicate valid entries by normalized `url`, sort them inter
 
 
 <!-- @trace
-source: fetch-latest-articles
-updated: 2026-12-03
+source: fix-atom-precision-and-scheme-fallback
+updated: 2026-12-07
 code:
-  - pyproject.toml
-  - src/github_profile/fetchers/__init__.py
   - src/github_profile/fetchers/atom.py
-  - src/github_profile/models/__init__.py
-  - src/github_profile/models/article.py
-  - tests/fixtures/atom_sample.xml
-  - uv.lock
 tests:
-  - tests/test_article_model.py
   - tests/test_atom_fetcher.py
 -->
 

@@ -34,19 +34,20 @@ class _ParsedEntry:
 
 def _parse_published(entry: feedparser.FeedParserDict) -> datetime | None:
     """Extract and normalize an entry's published timestamp to UTC naive datetime."""
-    parsed_time = entry.get("published_parsed")
-    if parsed_time is not None:
-        return datetime(*parsed_time[:6], tzinfo=UTC).replace(tzinfo=None)
-
     raw_published = entry.get("published")
     if isinstance(raw_published, str) and raw_published.strip():
         try:
             dt = datetime.fromisoformat(raw_published.strip())
         except ValueError:
-            return None
-        if dt.tzinfo is not None:
-            return dt.astimezone(UTC).replace(tzinfo=None)
-        return dt
+            pass
+        else:
+            if dt.tzinfo is not None:
+                return dt.astimezone(UTC).replace(tzinfo=None)
+            return dt
+
+    parsed_time = entry.get("published_parsed")
+    if parsed_time is not None:
+        return datetime(*parsed_time[:6], tzinfo=UTC).replace(tzinfo=None)
 
     return None
 
@@ -69,7 +70,11 @@ def _extract_categories_and_tags(
         if not term:
             continue
 
-        path = urlparse(scheme).path
+        try:
+            path = urlparse(scheme).path
+        except ValueError as exc:
+            logger.warning("Skipping category with invalid scheme %r: %s", scheme, exc)
+            continue
         if "/categories/" in path:
             if term not in seen_categories:
                 seen_categories.add(term)
