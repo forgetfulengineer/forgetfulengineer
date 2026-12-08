@@ -648,6 +648,85 @@ def test_fetch_latest_articles_resolves_relative_link_against_response_url() -> 
     assert str(articles[0].url) == "https://forgetfulengineer.github.io/posts/hello/"
 
 
+# spectra-scenario: fetch-latest-articles / Relative entry link resolved against final response URL
+def test_fetch_latest_articles_whitespace_content_location_falls_back_to_response_url() -> (
+    None
+):
+    """Verify whitespace-only Content-Location falls back to the final response URL."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Whitespace Content-Location Post</title>
+    <link href="/posts/hello/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            text=xml,
+            headers={"Content-Location": "   \t  "},
+        )
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert len(articles) == 1
+    assert str(articles[0].url) == "https://forgetfulengineer.github.io/posts/hello/"
+
+
+# spectra-scenario: fetch-latest-articles / Relative entry link resolved against Content-Location header
+# spectra-scenario: fetch-latest-articles / Relative entry link resolved against Content-Location header / Relative and absolute Content-Location base resolution
+@pytest.mark.parametrize(
+    ("feed_url", "content_location", "entry_href", "expected_url"),
+    [
+        (
+            "https://forgetfulengineer.github.io/feeds/atom.xml",
+            "/blog/atom.xml",
+            "posts/hello/",
+            "https://forgetfulengineer.github.io/blog/posts/hello/",
+        ),
+        (
+            "https://forgetfulengineer.github.io/feeds/atom.xml",
+            "https://cdn.example.com/blog/atom.xml",
+            "posts/hello/",
+            "https://cdn.example.com/blog/posts/hello/",
+        ),
+    ],
+)
+def test_fetch_latest_articles_resolves_relative_link_against_content_location(
+    feed_url: str,
+    content_location: str,
+    entry_href: str,
+    expected_url: str,
+) -> None:
+    """Verify non-whitespace Content-Location takes precedence over final response URL."""
+    xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Test Feed</title>
+  <entry>
+    <title>Content-Location Post</title>
+    <link href="{entry_href}"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            text=xml,
+            headers={"Content-Location": content_location},
+        )
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(feed_url=feed_url, client=client)
+
+    assert len(articles) == 1
+    assert str(articles[0].url) == expected_url
+
+
 # spectra-scenario: fetch-latest-articles / Malformed or non-feed XML payload
 def test_fetch_latest_articles_plain_text_not_treated_as_path_or_url(
     monkeypatch: pytest.MonkeyPatch,
