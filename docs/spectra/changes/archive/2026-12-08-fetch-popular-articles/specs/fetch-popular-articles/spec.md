@@ -1,0 +1,79 @@
+## Purpose
+
+Fetches monthly popular article rankings from the Popular API, validates the response, normalizes and deduplicates article paths into canonical `/<segments>/` strings, and returns up to 5 `PopularArticle` models in original API order for downstream metadata enrichment.
+
+## ADDED Requirements
+
+### Requirement: Fetch Popular API over HTTP
+The fetcher SHALL retrieve popular posts from the configured Popular API endpoint (defaulting to `https://forgetfulengineer-ga-data.netlify.app/api/popular-posts`) using `httpx`, accepting an optional injected `httpx.Client` for reuse and testability and creating a short-lived `httpx.Client(timeout=timeout)` when `client` is `None`. The fetcher SHALL validate `limit > 0` and `timeout > 0`, raising `ValueError` otherwise. On HTTP 200 responses, the fetcher SHALL parse the JSON payload, verify that the root value is an object with `code == "SUCCESS"`, `data` is an object, and `data.month` is a list. On non-200 responses, invalid JSON, unexpected payload structures, or `code != "SUCCESS"`, the fetcher SHALL raise `PopularApiError` without assuming optional error fields (`code`, `message`, `data`, `errors`) are present. On network connection failures or request timeouts, the fetcher SHALL propagate `httpx.RequestError`.
+
+#### Scenario: Successful HTTP 200 fetch and parse
+- **GIVEN** an HTTP client returning `200 OK` with `code == "SUCCESS"` and a valid `data.month` list
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it returns a list of validated `PopularArticle` instances
+
+#### Scenario: Non-200 API error response with optional fields
+- **GIVEN** an HTTP client returning a non-200 status (such as `404`, `403`, `405`, or `500`) with a JSON error body containing `code` and `message` (or omitting optional fields such as `errors` or `data`), or returning a non-JSON body
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it raises `PopularApiError` including the HTTP status code and any available API error `code`/`message`
+
+#### Scenario: Business error code on HTTP 200 or malformed JSON payload
+- **GIVEN** an HTTP client returning `200 OK` with `code != "SUCCESS"`, invalid JSON bytes, or a payload where `data` or `data.month` has an unexpected type
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it raises `PopularApiError` instead of returning an empty list
+
+#### Scenario: Connection failure or timeout
+- **GIVEN** an HTTP client raising `httpx.ConnectError` or `httpx.TimeoutException`
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** the `httpx.RequestError` propagates to the caller
+
+---
+
+### Requirement: Extract top monthly popular articles in original order
+The fetcher SHALL read only `data.month` from the Popular API response, preserve the exact order returned by the API without re-sorting, ignore `data.allTime`, exclude `pageviews` from the output, skip invalid or duplicate entries, and return at most `limit` (default `5`) `PopularArticle` instances with contiguous `rank` values starting at `1`.
+
+#### Scenario: Preserve API order, limit to 5, and assign 1-based contiguous rank
+- **GIVEN** `data.month` containing more than 5 valid unique articles and `data.allTime` containing different articles
+- **WHEN** `fetch_popular_articles` runs with default `limit=5`
+- **THEN** it returns exactly the first 5 unique valid articles from `data.month` in their original API order with `rank` `1` through `5`, ignores `data.allTime`, and omits `pageviews`
+
+##### Example: Top 5 extraction and contiguous ranking after skipping invalid/duplicate entries
+- **GIVEN** `data.month` entries in order: `("/AI/post-1/", 10)`, `("", 50)`, `("AI/post-1", 40)`, `("/Backend/post-2/", 30)`, `("/Other/post-3/", 20)`, `("/AI/post-4/", 15)`, `("/AI/post-5/", 12)`, `("/AI/post-6/", 8)`
+- **WHEN** `fetch_popular_articles` runs with `limit=5`
+- **THEN** output is `PopularArticle(path="/AI/post-1/", rank=1)`, `PopularArticle(path="/Backend/post-2/", rank=2)`, `PopularArticle(path="/Other/post-3/", rank=3)`, `PopularArticle(path="/AI/post-4/", rank=4)`, `PopularArticle(path="/AI/post-5/", rank=5)`
+
+#### Scenario: Empty monthly list returns empty list
+- **GIVEN** an HTTP 200 `SUCCESS` response where `data.month` is `[]`
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it returns `[]`
+
+---
+
+### Requirement: Normalize and deduplicate article paths
+The fetcher SHALL normalize each `data.month` item's `path` into a canonical `/<segments>/` format while preserving original character casing and path hierarchy. Normalization SHALL strip surrounding whitespace, strip `?query` and `#fragment` components, decode percent-encoded characters via `unquote`, collapse repeated slashes, and ensure a single leading `/` and trailing `/`. The fetcher SHALL reject non-string values, empty or root-only paths (`"/"`), full URLs (containing a URL scheme, netloc, or `//` prefix), and path traversal segments (`"."` or `".."`), logging a warning and skipping those entries. Duplicate entries that resolve to the same normalized `path` SHALL be deduplicated by keeping only the first occurrence.
+
+#### Scenario: Normalize path format variations while preserving case
+- **GIVEN** `data.month` entries with varying leading/trailing slashes, repeated slashes, percent-encoding, or trailing `?query` / `#fragment`
+- **WHEN** the fetcher normalizes each `path`
+- **THEN** equivalent paths resolve to the same `/<segments>/` string with original casing preserved and are deduplicated
+
+##### Example: Path normalization and invalid path rejection
+| Raw Input `path` | Expected Normalized `path` | Notes |
+| --- | --- | --- |
+| `"AI/antigravity-ide-conversation-recovery"` | `"/AI/antigravity-ide-conversation-recovery/"` | Missing leading and trailing slashes |
+| `"//Other//Tool/Unix-imestamp-Conversion/"` | `"/Other/Tool/Unix-imestamp-Conversion/"` | Repeated slashes collapsed, case preserved |
+| `"/AI/post/?utm_source=github#top"` | `"/AI/post/"` | Query and fragment stripped |
+| `"/AI/%70ost/"` | `"/AI/post/"` | Percent-encoding decoded |
+| `""` or `"/"` | skipped (invalid) | Empty or root-only path |
+| `"https://forgetfulengineer.github.io/AI/post/"` | skipped (invalid) | Full URL rejected |
+| `"/AI/../secret/"` | skipped (invalid) | Path traversal rejected |
+
+---
+
+### Requirement: Validate PopularArticle data model
+The `PopularArticle` Pydantic model SHALL define `path` (`str`, minimum length `1`) and `rank` (`int`, `>= 1`), and SHALL NOT include `pageviews` or `allTime` fields.
+
+#### Scenario: Valid and invalid PopularArticle instantiation
+- **GIVEN** valid or invalid `path` and `rank` values
+- **WHEN** `PopularArticle` is instantiated
+- **THEN** valid values produce a `PopularArticle` with only `path` and `rank`, while empty `path` or `rank < 1` raises `ValidationError`

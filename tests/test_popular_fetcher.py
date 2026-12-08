@@ -1,0 +1,333 @@
+# ruff: noqa: E501
+import logging
+
+import httpx
+import pytest
+
+from github_profile.fetchers.popular import (
+    DEFAULT_POPULAR_API_URL,
+    PopularApiError,
+    fetch_popular_articles,
+    normalize_popular_path,
+)
+from github_profile.models.popular_article import PopularArticle
+
+
+def _mock_client(handler: httpx.MockTransport) -> httpx.Client:
+    return httpx.Client(transport=handler)
+
+
+def _success_payload(
+    month: list[dict[str, object]],
+    all_time: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    return {
+        "code": "SUCCESS",
+        "message": "Query successful",
+        "data": {
+            "month": month,
+            "allTime": all_time
+            if all_time is not None
+            else [{"path": "/AllTime/only/", "pageviews": 9999}],
+        },
+    }
+
+
+# spectra-scenario: fetch-popular-articles / Successful HTTP 200 fetch and parse
+def test_fetch_popular_articles_http_200_success() -> None:
+    """Verify HTTP 200 JSON is fetched, parsed, and returned as PopularArticle list."""
+    payload = _success_payload(
+        month=[
+            {"path": "/AI/antigravity-ide-conversation-recovery/", "pageviews": 176},
+            {"path": "/Other/Tool/Unix-imestamp-Conversion/", "pageviews": 117},
+        ]
+    )
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, json=payload)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_popular_articles(client=client)
+
+    assert requested_urls == [DEFAULT_POPULAR_API_URL]
+    assert articles == [
+        PopularArticle(path="/AI/antigravity-ide-conversation-recovery/", rank=1),
+        PopularArticle(path="/Other/Tool/Unix-imestamp-Conversion/", rank=2),
+    ]
+
+
+def test_fetch_popular_articles_creates_managed_client_when_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify default short-lived httpx.Client is created and closed when omitted."""
+    payload = _success_payload(month=[{"path": "/AI/post-1/", "pageviews": 10}])
+    created_timeouts: list[float] = []
+    closed_flags: list[bool] = []
+
+    class _TrackedClient(httpx.Client):
+        def __init__(self, *, timeout: float) -> None:
+            created_timeouts.append(timeout)
+            super().__init__(
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(200, json=payload)
+                ),
+                timeout=timeout,
+            )
+
+        def __exit__(self, *args: object) -> None:
+            super().__exit__(*args)
+            closed_flags.append(self.is_closed)
+
+    monkeypatch.setattr(httpx, "Client", _TrackedClient)
+
+    articles = fetch_popular_articles(timeout=7.5)
+
+    assert created_timeouts == [7.5]
+    assert closed_flags == [True]
+    assert articles == [PopularArticle(path="/AI/post-1/", rank=1)]
+
+
+@pytest.mark.parametrize("bad_limit", [0, -1])
+def test_fetch_popular_articles_invalid_limit_raises(bad_limit: int) -> None:
+    """Verify limit <= 0 raises ValueError."""
+    with pytest.raises(ValueError, match="limit"):
+        fetch_popular_articles(limit=bad_limit)
+
+
+@pytest.mark.parametrize("bad_timeout", [0.0, -5.0])
+def test_fetch_popular_articles_invalid_timeout_raises(bad_timeout: float) -> None:
+    """Verify timeout <= 0 raises ValueError."""
+    with pytest.raises(ValueError, match="timeout"):
+        fetch_popular_articles(timeout=bad_timeout)
+
+
+# spectra-scenario: fetch-popular-articles / Preserve API order, limit to 5, and assign 1-based contiguous rank
+def test_fetch_popular_articles_preserves_order_limits_to_5_and_ignores_all_time() -> (
+    None
+):
+    """Verify API order is preserved, only top 5 returned, allTime/pageviews ignored."""
+    month_entries = [
+        {"path": "/AI/low-views-first/", "pageviews": 5},
+        {"path": "/Backend/high-views-second/", "pageviews": 900},
+        {"path": "/Other/third/", "pageviews": 40},
+        {"path": "/AI/fourth/", "pageviews": 30},
+        {"path": "/AI/fifth/", "pageviews": 20},
+        {"path": "/AI/sixth-excluded/", "pageviews": 10},
+    ]
+    all_time_entries = [
+        {"path": "/AllTime/top-1/", "pageviews": 99999},
+        {"path": "/AllTime/top-2/", "pageviews": 88888},
+    ]
+    payload = _success_payload(month=month_entries, all_time=all_time_entries)
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    with _mock_client(transport) as client:
+        articles = fetch_popular_articles(client=client)
+
+    assert len(articles) == 5
+    assert [article.model_dump() for article in articles] == [
+        {"path": "/AI/low-views-first/", "rank": 1},
+        {"path": "/Backend/high-views-second/", "rank": 2},
+        {"path": "/Other/third/", "rank": 3},
+        {"path": "/AI/fourth/", "rank": 4},
+        {"path": "/AI/fifth/", "rank": 5},
+    ]
+    for article in articles:
+        assert "pageviews" not in article.model_dump()
+        assert not hasattr(article, "pageviews")
+        assert not hasattr(article, "allTime")
+
+
+# spectra-scenario: fetch-popular-articles / Preserve API order, limit to 5, and assign 1-based contiguous rank / Top 5 extraction and contiguous ranking after skipping invalid/duplicate entries
+def test_fetch_popular_articles_contiguous_rank_after_skipping_invalid_and_duplicates() -> (
+    None
+):
+    """Verify invalid and duplicate entries are skipped with contiguous 1..5 ranks."""
+    payload = _success_payload(
+        month=[
+            {"path": "/AI/post-1/", "pageviews": 10},
+            {"path": "", "pageviews": 50},
+            {"path": "AI/post-1", "pageviews": 40},
+            {"path": "/Backend/post-2/", "pageviews": 30},
+            {"path": "/Other/post-3/", "pageviews": 20},
+            {"path": "/AI/post-4/", "pageviews": 15},
+            {"path": "/AI/post-5/", "pageviews": 12},
+            {"path": "/AI/post-6/", "pageviews": 8},
+        ]
+    )
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    with _mock_client(transport) as client:
+        articles = fetch_popular_articles(client=client, limit=5)
+
+    assert articles == [
+        PopularArticle(path="/AI/post-1/", rank=1),
+        PopularArticle(path="/Backend/post-2/", rank=2),
+        PopularArticle(path="/Other/post-3/", rank=3),
+        PopularArticle(path="/AI/post-4/", rank=4),
+        PopularArticle(path="/AI/post-5/", rank=5),
+    ]
+
+
+# spectra-scenario: fetch-popular-articles / Empty monthly list returns empty list
+def test_fetch_popular_articles_empty_month_returns_empty_list() -> None:
+    """Verify empty data.month returns [] even if data.allTime has items."""
+    payload = _success_payload(
+        month=[],
+        all_time=[{"path": "/AllTime/only/", "pageviews": 500}],
+    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    with _mock_client(transport) as client:
+        articles = fetch_popular_articles(client=client)
+
+    assert articles == []
+
+
+# spectra-scenario: fetch-popular-articles / Normalize path format variations while preserving case
+def test_fetch_popular_articles_normalizes_and_deduplicates_equivalent_paths() -> None:
+    """Verify equivalent path formats deduplicate while preserving case."""
+    payload = _success_payload(
+        month=[
+            {"path": "AI/My-Post", "pageviews": 100},
+            {"path": "/AI/My-Post/?utm_source=x#top", "pageviews": 90},
+            {"path": "//AI//%4dy-Post/", "pageviews": 80},
+            {"path": "/Other/Case-Preserved/", "pageviews": 70},
+        ]
+    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    with _mock_client(transport) as client:
+        articles = fetch_popular_articles(client=client)
+
+    assert articles == [
+        PopularArticle(path="/AI/My-Post/", rank=1),
+        PopularArticle(path="/Other/Case-Preserved/", rank=2),
+    ]
+
+
+# spectra-scenario: fetch-popular-articles / Normalize path format variations while preserving case / Path normalization and invalid path rejection
+@pytest.mark.parametrize(
+    ("raw_path", "expected"),
+    [
+        (
+            "AI/antigravity-ide-conversation-recovery",
+            "/AI/antigravity-ide-conversation-recovery/",
+        ),
+        (
+            "//Other//Tool/Unix-imestamp-Conversion/",
+            "/Other/Tool/Unix-imestamp-Conversion/",
+        ),
+        ("/AI/post/?utm_source=github#top", "/AI/post/"),
+        ("/AI/%70ost/", "/AI/post/"),
+        ("", None),
+        ("/", None),
+        ("https://forgetfulengineer.github.io/AI/post/", None),
+        ("//cdn.example.com/AI/post/", None),
+        ("/AI/../secret/", None),
+        ("/AI/./post/", None),
+    ],
+)
+def test_normalize_popular_path_cases(raw_path: str, expected: str | None) -> None:
+    """Verify path normalization and invalid path rejection rules."""
+    assert normalize_popular_path(raw_path) == expected
+
+
+def test_fetch_popular_articles_skips_non_dict_or_missing_path_with_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify malformed month entries are logged and skipped without crashing."""
+    payload = _success_payload(
+        month=[
+            "not-a-dict",  # type: ignore[list-item]
+            {"pageviews": 20},
+            {"path": "   ", "pageviews": 10},
+            {"path": "/AI/valid-post/", "pageviews": 5},
+        ]
+    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    with caplog.at_level(logging.WARNING):
+        with _mock_client(transport) as client:
+            articles = fetch_popular_articles(client=client)
+
+    assert articles == [PopularArticle(path="/AI/valid-post/", rank=1)]
+    assert len(caplog.records) >= 1
+
+
+# spectra-scenario: fetch-popular-articles / Non-200 API error response with optional fields
+@pytest.mark.parametrize(
+    ("status_code", "body"),
+    [
+        (
+            404,
+            {
+                "code": "NOT_FOUND",
+                "message": "Endpoint not found",
+                "data": None,
+                "errors": {},
+            },
+        ),
+        (405, {"code": "METHOD_NOT_ALLOWED", "message": "Method not allowed"}),
+        (403, {"code": "CORS_FORBIDDEN"}),
+        (500, {"code": "INTERNAL_SERVER_ERROR", "message": "Boom", "data": None}),
+        (502, "Bad Gateway"),
+    ],
+)
+def test_fetch_popular_articles_non_200_raises_popular_api_error(
+    status_code: int, body: dict[str, object] | str
+) -> None:
+    """Verify non-200 HTTP responses raise PopularApiError without assuming optional fields."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(body, dict):
+            return httpx.Response(status_code, json=body)
+        return httpx.Response(status_code, text=body)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(PopularApiError, match=str(status_code)):
+            fetch_popular_articles(client=client)
+
+
+# spectra-scenario: fetch-popular-articles / Business error code on HTTP 200 or malformed JSON payload
+@pytest.mark.parametrize(
+    "response_factory",
+    [
+        lambda: httpx.Response(200, text="{not valid json"),
+        lambda: httpx.Response(200, json=["unexpected", "list"]),
+        lambda: httpx.Response(
+            200,
+            json={"code": "INTERNAL_SERVER_ERROR", "message": "Failed", "data": None},
+        ),
+        lambda: httpx.Response(200, json={"code": "SUCCESS", "data": None}),
+        lambda: httpx.Response(
+            200, json={"code": "SUCCESS", "data": {"month": "not-a-list"}}
+        ),
+    ],
+)
+def test_fetch_popular_articles_invalid_200_payload_raises_popular_api_error(
+    response_factory,
+) -> None:
+    """Verify invalid JSON, non-SUCCESS code, or unexpected structure raises PopularApiError."""
+    transport = httpx.MockTransport(lambda request: response_factory())
+    with _mock_client(transport) as client:
+        with pytest.raises(PopularApiError):
+            fetch_popular_articles(client=client)
+
+
+# spectra-scenario: fetch-popular-articles / Connection failure or timeout
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda req: httpx.ConnectError("connection failed", request=req),
+        lambda req: httpx.ReadTimeout("timed out", request=req),
+    ],
+)
+def test_fetch_popular_articles_transport_errors_propagate(exc_factory) -> None:
+    """Verify connection failures and timeouts propagate as httpx.RequestError."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc_factory(request)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.RequestError):
+            fetch_popular_articles(client=client)
