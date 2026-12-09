@@ -192,7 +192,7 @@ def test_fetch_popular_articles_normalizes_and_deduplicates_equivalent_paths() -
         month=[
             {"path": "AI/My-Post", "pageviews": 100},
             {"path": "/AI/My-Post/?utm_source=x#top", "pageviews": 90},
-            {"path": "//AI//%4dy-Post/", "pageviews": 80},
+            {"path": "/AI//%4dy-Post/", "pageviews": 80},
             {"path": "/Other/Case-Preserved/", "pageviews": 70},
         ]
     )
@@ -215,7 +215,7 @@ def test_fetch_popular_articles_normalizes_and_deduplicates_equivalent_paths() -
             "/AI/antigravity-ide-conversation-recovery/",
         ),
         (
-            "//Other//Tool/Unix-imestamp-Conversion/",
+            "/Other//Tool/Unix-imestamp-Conversion/",
             "/Other/Tool/Unix-imestamp-Conversion/",
         ),
         ("/AI/post/?utm_source=github#top", "/AI/post/"),
@@ -223,7 +223,12 @@ def test_fetch_popular_articles_normalizes_and_deduplicates_equivalent_paths() -
         ("", None),
         ("/", None),
         ("https://forgetfulengineer.github.io/AI/post/", None),
+        ("//Other//Tool/Unix-imestamp-Conversion/", None),
+        ("//localhost/AI/post/", None),
         ("//cdn.example.com/AI/post/", None),
+        ("%2F%2Fevil.com/AI/post/", None),
+        ("https%3A//evil.com/AI/post/", None),
+        ("https%3A%2F%2Fevil.com%2FAI%2Fpost%2F", None),
         ("/AI/../secret/", None),
         ("/AI/./post/", None),
     ],

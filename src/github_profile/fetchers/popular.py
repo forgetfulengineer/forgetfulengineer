@@ -25,18 +25,21 @@ def normalize_popular_path(raw_path: object) -> str | None:
     if not text:
         return None
 
+    decoded_raw = unquote(text).strip()
     try:
         parsed = urlparse(text)
+        decoded_parsed = urlparse(decoded_raw)
     except ValueError:
         return None
 
-    if parsed.scheme:
-        return None
-    if text.startswith("//"):
-        if "." in parsed.netloc:
-            return None
-        parsed = urlparse(f"/{text.lstrip('/')}")
-    elif parsed.netloc:
+    if (
+        parsed.scheme
+        or decoded_parsed.scheme
+        or parsed.netloc
+        or decoded_parsed.netloc
+        or text.startswith("//")
+        or decoded_raw.startswith("//")
+    ):
         return None
 
     decoded_path = unquote(parsed.path)
