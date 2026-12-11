@@ -1,5 +1,5 @@
 import logging
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -27,8 +27,8 @@ def normalize_popular_path(raw_path: object) -> str | None:
 
     decoded_raw = unquote(text).strip()
     try:
-        parsed = urlparse(text)
-        decoded_parsed = urlparse(decoded_raw)
+        parsed = urlsplit(text)
+        decoded_parsed = urlsplit(decoded_raw)
     except ValueError:
         return None
 
@@ -47,7 +47,10 @@ def normalize_popular_path(raw_path: object) -> str | None:
     if not segments or any(segment in {".", ".."} for segment in segments):
         return None
 
-    return f"/{'/'.join(segments)}/"
+    safe_segments = [
+        segment.replace("?", "%3F").replace("#", "%23") for segment in segments
+    ]
+    return f"/{'/'.join(safe_segments)}/"
 
 
 def _build_api_error_message(response: httpx.Response) -> str:
