@@ -1,5 +1,8 @@
 # ruff: noqa: E501
+import gzip
+import json
 import logging
+from collections.abc import Iterator
 
 import httpx
 import pytest
@@ -15,7 +18,20 @@ from github_profile.models.popular_article import PopularArticle
 
 
 def _mock_client(handler: httpx.MockTransport) -> httpx.Client:
-    return httpx.Client(transport=handler)
+    def _streaming_handler(request: httpx.Request) -> httpx.Response:
+        response = handler.handle_request(request)
+        if not response.is_stream_consumed:
+            return response
+
+        return httpx.Response(
+            response.status_code,
+            headers=response.headers,
+            stream=httpx.ByteStream(response.content),
+            extensions=response.extensions,
+            request=request,
+        )
+
+    return httpx.Client(transport=httpx.MockTransport(_streaming_handler))
 
 
 def _success_payload(
@@ -35,7 +51,10 @@ def _success_payload(
 
 
 # spectra-scenario: fetch-popular-articles / Successful HTTP 200 fetch and parse
-def test_fetch_popular_articles_http_200_success() -> None:
+@pytest.mark.parametrize("content_encoding", [None, "identity"])
+def test_fetch_popular_articles_http_200_success(
+    content_encoding: str | None,
+) -> None:
     """Verify HTTP 200 JSON is fetched, parsed, and returned as PopularArticle list."""
     payload = _success_payload(
         month=[
@@ -44,19 +63,154 @@ def test_fetch_popular_articles_http_200_success() -> None:
         ]
     )
     requested_urls: list[str] = []
+    requested_accept_encodings: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requested_urls.append(str(request.url))
-        return httpx.Response(200, json=payload)
+        requested_accept_encodings.append(request.headers.get("accept-encoding"))
+        headers = (
+            {} if content_encoding is None else {"Content-Encoding": content_encoding}
+        )
+        return httpx.Response(200, json=payload, headers=headers)
 
     with _mock_client(httpx.MockTransport(handler)) as client:
         articles = fetch_popular_articles(client=client)
 
     assert requested_urls == [DEFAULT_POPULAR_API_URL]
+    assert requested_accept_encodings == ["identity"]
     assert articles == [
         PopularArticle(path="/AI/antigravity-ide-conversation-recovery/", rank=1),
         PopularArticle(path="/Other/Tool/Unix-imestamp-Conversion/", rank=2),
     ]
+
+
+# spectra-scenario: fetch-popular-articles / Successful HTTP 200 fetch and parse
+def test_fetch_popular_articles_accepts_response_at_exact_size_limit() -> None:
+    """Verify a valid response whose body is exactly 1 MiB is accepted."""
+    size_limit = 1_048_576
+    payload = json.dumps(
+        _success_payload(month=[{"path": "/AI/post-1/", "pageviews": 10}])
+    ).encode()
+    body = payload + b" " * (size_limit - len(payload))
+
+    with _mock_client(
+        httpx.MockTransport(lambda request: httpx.Response(200, content=body))
+    ) as client:
+        articles = fetch_popular_articles(client=client)
+
+    assert len(body) == size_limit
+    assert articles == [PopularArticle(path="/AI/post-1/", rank=1)]
+
+
+# spectra-scenario: fetch-popular-articles / Reject response with Content-Length above the limit
+@pytest.mark.parametrize("status_code", [200, 502])
+@pytest.mark.parametrize(
+    "content_length",
+    [
+        str(1_048_577),
+        pytest.param("9" * 5_000, id="very-large-content-length"),
+    ],
+)
+def test_fetch_popular_articles_rejects_oversized_content_length(
+    status_code: int, content_length: str
+) -> None:
+    """Verify oversized Content-Length is rejected before reading the body."""
+
+    class _TrackedStream(httpx.SyncByteStream):
+        was_read = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            self.was_read = True
+            yield b"body must not be read"
+
+        def close(self) -> None:
+            pass
+
+    stream = _TrackedStream()
+
+    with _mock_client(
+        httpx.MockTransport(
+            lambda request: httpx.Response(
+                status_code,
+                headers={"Content-Length": content_length},
+                stream=stream,
+            )
+        )
+    ) as client:
+        with pytest.raises(PopularApiError, match="size limit"):
+            fetch_popular_articles(client=client)
+
+    assert stream.was_read is False
+
+
+# spectra-scenario: fetch-popular-articles / Reject streamed body above the limit without Content-Length
+@pytest.mark.parametrize("content_length", [None, "invalid"])
+def test_fetch_popular_articles_rejects_oversized_stream_without_valid_length(
+    content_length: str | None,
+) -> None:
+    """Verify raw response bytes are limited when Content-Length is unusable."""
+
+    class _TrackedStream(httpx.SyncByteStream):
+        yielded_chunks = 0
+
+        def __iter__(self) -> Iterator[bytes]:
+            for chunk in (
+                b"x" * 1_048_576,
+                b"y" * (64 * 1024),
+                b"must not be read",
+            ):
+                self.yielded_chunks += 1
+                yield chunk
+
+        def close(self) -> None:
+            pass
+
+    stream = _TrackedStream()
+    headers = {} if content_length is None else {"Content-Length": content_length}
+
+    with _mock_client(
+        httpx.MockTransport(
+            lambda request: httpx.Response(200, headers=headers, stream=stream)
+        )
+    ) as client:
+        with pytest.raises(PopularApiError, match="size limit"):
+            fetch_popular_articles(client=client)
+
+    assert stream.yielded_chunks == 2
+
+
+# spectra-scenario: fetch-popular-articles / Reject compressed response before reading its body
+@pytest.mark.parametrize("status_code", [200, 502])
+def test_fetch_popular_articles_rejects_compressed_body_before_reading(
+    status_code: int,
+) -> None:
+    """Verify unsupported content encoding is rejected without body iteration."""
+
+    class _TrackedStream(httpx.SyncByteStream):
+        was_read = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            self.was_read = True
+            yield gzip.compress(b"{}")
+
+        def close(self) -> None:
+            pass
+
+    stream = _TrackedStream()
+
+    with _mock_client(
+        httpx.MockTransport(
+            lambda request: httpx.Response(
+                status_code,
+                headers={"Content-Encoding": "gzip"},
+                stream=stream,
+            )
+        )
+    ) as client:
+        with pytest.raises(PopularApiError, match="Content-Encoding"):
+            fetch_popular_articles(client=client)
+
+    assert stream.was_read is False
 
 
 def test_fetch_popular_articles_creates_managed_client_when_none(
@@ -72,7 +226,11 @@ def test_fetch_popular_articles_creates_managed_client_when_none(
             created_timeouts.append(timeout)
             super().__init__(
                 transport=httpx.MockTransport(
-                    lambda request: httpx.Response(200, json=payload)
+                    lambda request: httpx.Response(
+                        200,
+                        headers={"Content-Type": "application/json"},
+                        stream=httpx.ByteStream(json.dumps(payload).encode()),
+                    )
                 ),
                 timeout=timeout,
             )

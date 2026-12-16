@@ -1,3 +1,4 @@
+import json
 import logging
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -8,6 +9,8 @@ from github_profile.models.popular_article import PopularArticle
 DEFAULT_POPULAR_API_URL = (
     "https://forgetfulengineer-ga-data.netlify.app/api/popular-posts"
 )
+MAX_POPULAR_RESPONSE_BYTES = 1 * 1024 * 1024
+POPULAR_RESPONSE_CHUNK_BYTES = 64 * 1024
 
 logger = logging.getLogger(__name__)
 
@@ -72,11 +75,11 @@ def normalize_popular_path(raw_path: object) -> str | None:
     return f"/{'/'.join(safe_segments)}/"
 
 
-def _build_api_error_message(response: httpx.Response) -> str:
+def _build_api_error_message(status_code: int, response_body: bytearray) -> str:
     """Build a descriptive error message from a non-200 Popular API response."""
-    base = f"HTTP {response.status_code}"
+    base = f"HTTP {status_code}"
     try:
-        payload = response.json()
+        payload = json.loads(response_body)
     except ValueError:
         return base
 
@@ -93,6 +96,43 @@ def _build_api_error_message(response: httpx.Response) -> str:
     return " ".join(parts)
 
 
+def _read_bounded_response_body(response: httpx.Response) -> bytearray:
+    """Read raw Popular API bytes without exceeding the response body limit."""
+    content_encoding = response.headers.get("Content-Encoding")
+    if content_encoding is not None and content_encoding.strip().lower() != "identity":
+        raise PopularApiError(
+            "Popular API response uses unsupported Content-Encoding: "
+            f"{content_encoding!r}"
+        )
+
+    content_length = response.headers.get("Content-Length")
+    if content_length is not None:
+        normalized_content_length = content_length.strip()
+        if normalized_content_length.isascii() and normalized_content_length.isdigit():
+            normalized_content_length = normalized_content_length.lstrip("0") or "0"
+            maximum_length = str(MAX_POPULAR_RESPONSE_BYTES)
+            exceeds_limit = len(normalized_content_length) > len(maximum_length) or (
+                len(normalized_content_length) == len(maximum_length)
+                and normalized_content_length > maximum_length
+            )
+            if exceeds_limit:
+                raise PopularApiError(
+                    "Popular API response exceeds size limit of "
+                    f"{MAX_POPULAR_RESPONSE_BYTES} bytes"
+                )
+
+    body = bytearray()
+    for chunk in response.iter_raw(chunk_size=POPULAR_RESPONSE_CHUNK_BYTES):
+        if len(body) + len(chunk) > MAX_POPULAR_RESPONSE_BYTES:
+            raise PopularApiError(
+                "Popular API response exceeds size limit of "
+                f"{MAX_POPULAR_RESPONSE_BYTES} bytes"
+            )
+        body.extend(chunk)
+
+    return body
+
+
 def _fetch_and_build_popular_articles(
     api_url: str,
     *,
@@ -100,17 +140,24 @@ def _fetch_and_build_popular_articles(
     limit: int,
 ) -> list[PopularArticle]:
     """Fetch Popular API data, validate response, normalize paths, and rank."""
-    response = client.get(api_url, follow_redirects=True)
-    if response.status_code != 200:
-        raise PopularApiError(
-            f"Popular API request failed ({_build_api_error_message(response)})"
-        )
+    with client.stream(
+        "GET",
+        api_url,
+        follow_redirects=True,
+        headers={"Accept-Encoding": "identity"},
+    ) as response:
+        response_body = _read_bounded_response_body(response)
+        if response.status_code != 200:
+            raise PopularApiError(
+                "Popular API request failed "
+                f"({_build_api_error_message(response.status_code, response_body)})"
+            )
 
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        safe_url = _sanitize_url_for_error(api_url)
-        raise PopularApiError(f"Invalid JSON response from {safe_url}") from exc
+        try:
+            payload = json.loads(response_body)
+        except ValueError as exc:
+            safe_url = _sanitize_url_for_error(api_url)
+            raise PopularApiError(f"Invalid JSON response from {safe_url}") from exc
 
     if not isinstance(payload, dict):
         raise PopularApiError("Unexpected Popular API response type: expected object")
