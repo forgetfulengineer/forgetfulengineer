@@ -13,3 +13,25 @@ class PopularArticle(BaseModel):
         if isinstance(value, str):
             return value.strip()
         return value
+
+    @field_validator("path", mode="after")
+    @classmethod
+    def _validate_canonical_path(cls, value: str) -> str:
+        if (
+            len(value) <= 2
+            or not value.startswith("/")
+            or not value.endswith("/")
+            or "//" in value
+            or "?" in value
+            or "#" in value
+            or any(character.isspace() for character in value)
+        ):
+            raise ValueError("path must use canonical '/<segments>/' format")
+
+        segments = value[1:-1].split("/")
+        if any(segment in {"", ".", ".."} for segment in segments):
+            raise ValueError(
+                "path segments must be non-empty and cannot be '.' or '..'"
+            )
+
+        return value
