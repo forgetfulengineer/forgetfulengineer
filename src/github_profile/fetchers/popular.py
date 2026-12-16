@@ -1,5 +1,5 @@
 import logging
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -14,6 +14,25 @@ logger = logging.getLogger(__name__)
 
 class PopularApiError(ValueError):
     """Raised when the Popular API returns an error or unexpected payload."""
+
+
+def _sanitize_url_for_error(url: str) -> str:
+    """Return an endpoint URL without userinfo, query parameters, or fragment."""
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return "<redacted URL>"
+
+    if not parsed.scheme or not hostname:
+        return "<redacted URL>"
+
+    authority = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None:
+        authority = f"{authority}:{port}"
+
+    return urlunsplit((parsed.scheme, authority, parsed.path, "", ""))
 
 
 def normalize_popular_path(raw_path: object) -> str | None:
@@ -67,10 +86,10 @@ def _build_api_error_message(response: httpx.Response) -> str:
     parts = [base]
     code = payload.get("code")
     if isinstance(code, str) and code.strip():
-        parts.append(f"code={code.strip()}")
+        parts.append(f"code={code.strip()!r}")
     message = payload.get("message")
     if isinstance(message, str) and message.strip():
-        parts.append(f"message={message.strip()}")
+        parts.append(f"message={message.strip()!r}")
     return " ".join(parts)
 
 
@@ -90,7 +109,8 @@ def _fetch_and_build_popular_articles(
     try:
         payload = response.json()
     except ValueError as exc:
-        raise PopularApiError(f"Invalid JSON response from {api_url}") from exc
+        safe_url = _sanitize_url_for_error(api_url)
+        raise PopularApiError(f"Invalid JSON response from {safe_url}") from exc
 
     if not isinstance(payload, dict):
         raise PopularApiError("Unexpected Popular API response type: expected object")

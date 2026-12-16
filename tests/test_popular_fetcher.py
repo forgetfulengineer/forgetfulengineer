@@ -7,6 +7,7 @@ import pytest
 from github_profile.fetchers.popular import (
     DEFAULT_POPULAR_API_URL,
     PopularApiError,
+    _sanitize_url_for_error,
     fetch_popular_articles,
     normalize_popular_path,
 )
@@ -295,8 +296,74 @@ def test_fetch_popular_articles_non_200_raises_popular_api_error(
         return httpx.Response(status_code, text=body)
 
     with _mock_client(httpx.MockTransport(handler)) as client:
-        with pytest.raises(PopularApiError, match=str(status_code)):
+        with pytest.raises(PopularApiError, match=str(status_code)) as exc_info:
             fetch_popular_articles(client=client)
+
+    if isinstance(body, dict):
+        message = str(exc_info.value)
+        if isinstance(body.get("code"), str):
+            assert body["code"] in message
+        if isinstance(body.get("message"), str):
+            assert body["message"] in message
+
+
+# spectra-scenario: fetch-popular-articles / Credential-bearing API URL omitted from invalid JSON errors
+def test_fetch_popular_articles_invalid_json_redacts_api_url_credentials() -> None:
+    """Verify invalid JSON errors omit URL credentials, query, and fragment."""
+    api_url = "https://user:secret@example.com/api?token=abc#section"
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text="{not valid json")
+    )
+
+    with _mock_client(transport) as client:
+        with pytest.raises(PopularApiError) as exc_info:
+            fetch_popular_articles(api_url, client=client)
+
+    message = str(exc_info.value)
+    assert "https://example.com/api" in message
+    assert "user" not in message
+    assert "secret" not in message
+    assert "token=abc" not in message
+    assert "section" not in message
+
+
+# spectra-scenario: fetch-popular-articles / Credential-bearing API URL omitted from invalid JSON errors
+@pytest.mark.parametrize(
+    ("api_url", "expected"),
+    [
+        ("https://user:secret@example.com:bad/api?token=abc", "<redacted URL>"),
+        (
+            "https://user:secret@[2001:db8::1]:8443/api?token=abc",
+            "https://[2001:db8::1]:8443/api",
+        ),
+    ],
+)
+def test_sanitize_url_for_error_handles_invalid_authority_and_ipv6(
+    api_url: str, expected: str
+) -> None:
+    """Verify invalid URL authorities fail closed and IPv6 URLs stay valid."""
+    sanitized_url = _sanitize_url_for_error(api_url)
+
+    assert sanitized_url == expected
+    assert "secret" not in sanitized_url
+    assert "token=abc" not in sanitized_url
+
+
+# spectra-scenario: fetch-popular-articles / Control characters in non-200 API fields are escaped
+def test_fetch_popular_articles_escapes_non_200_error_control_characters() -> None:
+    """Verify remote error fields cannot inject literal line breaks in errors."""
+    body = {"code": "ERR\nFAKE", "message": "bad\r\nline"}
+    transport = httpx.MockTransport(lambda request: httpx.Response(502, json=body))
+
+    with _mock_client(transport) as client:
+        with pytest.raises(PopularApiError) as exc_info:
+            fetch_popular_articles(client=client)
+
+    message = str(exc_info.value)
+    assert r"'ERR\nFAKE'" in message
+    assert r"'bad\r\nline'" in message
+    assert "\n" not in message
+    assert "\r" not in message
 
 
 # spectra-scenario: fetch-popular-articles / Business error code on HTTP 200 or malformed JSON payload
