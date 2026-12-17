@@ -214,6 +214,182 @@ def test_fetch_popular_articles_rejects_compressed_body_before_reading(
     assert stream.was_read is False
 
 
+# spectra-scenario: fetch-popular-articles / Follow a valid redirect after checking each response
+# spectra-scenario: fetch-popular-articles / Close each redirect response before requesting the next hop
+def test_fetch_popular_articles_checks_and_closes_each_redirect_response() -> None:
+    """Verify redirect bodies are checked and closed before the next request."""
+    payload = _success_payload(month=[{"path": "/AI/post-1/", "pageviews": 10}])
+    requests: list[httpx.Request] = []
+
+    class _TrackedStream(httpx.SyncByteStream):
+        closed = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            yield b"bounded redirect response"
+
+        def close(self) -> None:
+            self.closed = True
+
+    redirect_stream = _TrackedStream()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/api/popular-posts":
+            return httpx.Response(
+                302,
+                headers={"Location": "/api/final", "Content-Encoding": "identity"},
+                stream=redirect_stream,
+                request=request,
+            )
+
+        assert redirect_stream.closed is True
+        return httpx.Response(200, json=payload, request=request)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_popular_articles(client=client)
+
+    assert [str(request.url) for request in requests] == [
+        DEFAULT_POPULAR_API_URL,
+        "https://forgetfulengineer-ga-data.netlify.app/api/final",
+    ]
+    assert [request.headers.get("accept-encoding") for request in requests] == [
+        "identity",
+        "identity",
+    ]
+    assert redirect_stream.closed is True
+    assert articles == [PopularArticle(path="/AI/post-1/", rank=1)]
+
+
+# spectra-scenario: fetch-popular-articles / Reject oversized Content-Length on an intermediate redirect response
+def test_fetch_popular_articles_rejects_oversized_redirect_content_length() -> None:
+    """Verify an oversized redirect response cannot trigger its target request."""
+    requested_urls: list[str] = []
+
+    class _TrackedStream(httpx.SyncByteStream):
+        was_read = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            self.was_read = True
+            yield b"must not be read"
+
+        def close(self) -> None:
+            pass
+
+    stream = _TrackedStream()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(
+            302,
+            headers={"Location": "/api/final", "Content-Length": "1048577"},
+            stream=stream,
+            request=request,
+        )
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(PopularApiError, match="size limit"):
+            fetch_popular_articles(client=client)
+
+    assert requested_urls == [DEFAULT_POPULAR_API_URL]
+    assert stream.was_read is False
+
+
+# spectra-scenario: fetch-popular-articles / Reject an oversized streamed intermediate redirect response
+def test_fetch_popular_articles_rejects_oversized_redirect_stream() -> None:
+    """Verify an oversized redirect stream is rejected before its target request."""
+    requested_urls: list[str] = []
+
+    class _TrackedStream(httpx.SyncByteStream):
+        yielded_chunks = 0
+
+        def __iter__(self) -> Iterator[bytes]:
+            for chunk in (b"x" * 1_048_576, b"y" * (64 * 1024)):
+                self.yielded_chunks += 1
+                yield chunk
+
+        def close(self) -> None:
+            pass
+
+    stream = _TrackedStream()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(
+            302,
+            headers={"Location": "/api/final"},
+            stream=stream,
+            request=request,
+        )
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(PopularApiError, match="size limit"):
+            fetch_popular_articles(client=client)
+
+    assert requested_urls == [DEFAULT_POPULAR_API_URL]
+    assert stream.yielded_chunks == 2
+
+
+# spectra-scenario: fetch-popular-articles / Reject unsupported encoding on an intermediate redirect response
+def test_fetch_popular_articles_rejects_encoded_redirect_before_target() -> None:
+    """Verify an encoded redirect response is rejected before its target request."""
+    requested_urls: list[str] = []
+
+    class _TrackedStream(httpx.SyncByteStream):
+        was_read = False
+
+        def __iter__(self) -> Iterator[bytes]:
+            self.was_read = True
+            yield gzip.compress(b"redirect body")
+
+        def close(self) -> None:
+            pass
+
+    stream = _TrackedStream()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(
+            302,
+            headers={"Location": "/api/final", "Content-Encoding": "gzip"},
+            stream=stream,
+            request=request,
+        )
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(PopularApiError, match="Content-Encoding"):
+            fetch_popular_articles(client=client)
+
+    assert requested_urls == [DEFAULT_POPULAR_API_URL]
+    assert stream.was_read is False
+
+
+# spectra-scenario: fetch-popular-articles / Enforce configured redirect limit with HTTPX error semantics
+def test_fetch_popular_articles_uses_client_redirect_limit() -> None:
+    """Verify client.max_redirects limits requests with HTTPX's error type."""
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(
+            302,
+            headers={"Location": "/api/next"},
+            stream=httpx.ByteStream(b"bounded redirect"),
+            request=request,
+        )
+
+    with httpx.Client(
+        transport=httpx.MockTransport(handler),
+        max_redirects=1,
+    ) as client:
+        with pytest.raises(httpx.TooManyRedirects):
+            fetch_popular_articles(client=client)
+
+    assert requested_urls == [
+        DEFAULT_POPULAR_API_URL,
+        "https://forgetfulengineer-ga-data.netlify.app/api/next",
+    ]
+
+
 def test_fetch_popular_articles_creates_managed_client_when_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

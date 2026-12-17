@@ -7,18 +7,17 @@ Fetches, parses, normalizes, validates, deduplicates, resolves cover images, and
 ## Requirements
 
 ### Requirement: Fetch Atom feed over HTTP
-The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to `https://forgetfulengineer.github.io/atom.xml`) using `httpx` with HTTP redirects followed (`follow_redirects=True`), accepting an optional injected `httpx.Client` for reuse and testability. The fetcher SHALL pass raw response bytes (`response.content`) together with normalized `response_headers` carrying an absolute `content-location` base URI to `feedparser.parse` so non-XML payloads are never interpreted as file paths or URLs, XML encoding declarations are honored, and relative entry `<link>` values resolve against the base URI. When the HTTP response includes a non-whitespace `Content-Location` header, `response_headers` SHALL resolve that header value to an absolute URI against the final response URL and use it as `content-location`; when `Content-Location` is absent or whitespace-only, `response_headers` SHALL fall back to the final response URL as `content-location` (while XML `xml:base` remains honored by `feedparser` per RFC 3986). When the HTTP response omits `Content-Type` (or provides an empty/whitespace-only value), `response_headers` SHALL default `content-type` to `application/xml` without a `charset` parameter so payloads lacking an XML encoding declaration decode as UTF-8 rather than `iso-8859-1` while XML encoding declarations remain respected. The fetcher SHALL raise an explicit error on HTTP errors, timeouts, connection failures, or unparseable feed payloads—including when `feedparser` flags `bozo` or lacks `version` and entry validation yields zero valid entries—so downstream callers never mistake a failed fetch for an empty feed.
+The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to `https://forgetfulengineer.github.io/atom.xml`) using `httpx` and following HTTP redirects (`follow_redirects=True`), accepting an optional injected `httpx.Client` for reuse and testability. The fetcher SHALL pass raw response bytes (`response.content`) together with normalized `response_headers` carrying an absolute `content-location` base URI to `feedparser.parse` so non-XML payloads are never interpreted as file paths or URLs, XML encoding declarations are honored, and relative entry `<link>` values resolve against the base URI. When the HTTP response includes a non-whitespace `Content-Location` header, `response_headers` SHALL resolve that header value to an absolute URI against the final response URL and use it as `content-location`; when `Content-Location` is absent or whitespace-only, `response_headers` SHALL fall back to the final response URL as `content-location` (while XML `xml:base` remains honored by `feedparser` per RFC 3986). When the HTTP response omits `Content-Type` (or provides an empty/whitespace-only value), `response_headers` SHALL default `content-type` to `application/xml` without a `charset` parameter so payloads lacking an XML encoding declaration decode as UTF-8 rather than `iso-8859-1` while XML encoding declarations remain respected. The fetcher SHALL raise an explicit error on HTTP errors, timeouts, connection failures, or unparseable feed payloads—including when `feedparser` flags `bozo` or lacks `version` and entry validation yields zero valid entries—so downstream callers never mistake a failed fetch for an empty feed.
 
 #### Scenario: Successful HTTP 200 fetch and parse
 - **GIVEN** an HTTP client returning `200 OK` with a valid Atom XML payload
 - **WHEN** the Atom fetcher runs
 - **THEN** the response body is parsed via `feedparser` and returned as validated `Article` instances
 
-#### Scenario: HTTP redirect response followed
-- **GIVEN** an HTTP client returning a `301` or `302` redirect from the feed URL to a target URL that returns `200 OK` with a valid Atom XML payload
+#### Scenario: Follow an HTTP redirect to the Atom feed
+- **GIVEN** an HTTP client returning a `301` or `302` redirect from the configured feed URL to a valid Atom feed response
 - **WHEN** the Atom fetcher runs
-- **THEN** the fetcher follows the redirect and returns the parsed `Article` instances from the target response
-
+- **THEN** it requests the redirect target and parses the final response body into validated `Article` instances
 #### Scenario: Non-UTF-8 XML decoded via XML declaration
 - **GIVEN** an HTTP client returning `200 OK` with raw XML bytes declaring a non-UTF-8 encoding (such as `iso-8859-1`) and no charset in the HTTP `Content-Type` header
 - **WHEN** the Atom fetcher runs
@@ -72,10 +71,12 @@ The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to 
 
 
 <!-- @trace
-source: align-content-location-base-spec
-updated: 2026-12-07
+source: validate-popular-redirect-hops
+updated: 2026-12-17
+code:
+  - src/github_profile/fetchers/popular.py
 tests:
-  - tests/test_atom_fetcher.py
+  - tests/test_popular_fetcher.py
 -->
 
 ---

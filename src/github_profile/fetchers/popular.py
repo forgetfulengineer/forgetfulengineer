@@ -1,5 +1,6 @@
 import json
 import logging
+from contextlib import closing
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
@@ -143,24 +144,49 @@ def _fetch_and_build_popular_articles(
     limit: int,
 ) -> list[PopularArticle]:
     """Fetch Popular API data, validate response, normalize paths, and rank."""
-    with client.stream(
+    request = client.build_request(
         "GET",
         api_url,
-        follow_redirects=True,
         headers={"Accept-Encoding": "identity"},
-    ) as response:
-        response_body = _read_bounded_response_body(response)
-        if response.status_code != 200:
-            raise PopularApiError(
-                "Popular API request failed "
-                f"({_build_api_error_message(response.status_code, response_body)})"
-            )
+    )
+    redirect_count = 0
 
-        try:
-            payload = json.loads(response_body)
-        except (ValueError, RecursionError) as exc:
-            safe_url = _sanitize_url_for_error(api_url)
-            raise PopularApiError(f"Invalid JSON response from {safe_url}") from exc
+    while True:
+        with closing(
+            client.send(request, stream=True, follow_redirects=False)
+        ) as response:
+            response_body = _read_bounded_response_body(response)
+            next_request = response.next_request
+
+            if next_request is not None:
+                if redirect_count >= client.max_redirects:
+                    raise httpx.TooManyRedirects(
+                        "Exceeded maximum allowed redirects.",
+                        request=next_request,
+                    )
+
+                next_request.headers["Accept-Encoding"] = "identity"
+                redirect_count += 1
+            else:
+                if response.status_code != 200:
+                    error_message = _build_api_error_message(
+                        response.status_code,
+                        response_body,
+                    )
+                    raise PopularApiError(
+                        f"Popular API request failed ({error_message})"
+                    )
+
+                try:
+                    payload = json.loads(response_body)
+                except (ValueError, RecursionError) as exc:
+                    safe_url = _sanitize_url_for_error(api_url)
+                    raise PopularApiError(
+                        f"Invalid JSON response from {safe_url}"
+                    ) from exc
+                break
+
+        request = next_request
 
     if not isinstance(payload, dict):
         raise PopularApiError("Unexpected Popular API response type: expected object")
