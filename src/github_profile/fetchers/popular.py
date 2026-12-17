@@ -83,7 +83,7 @@ def _build_api_error_message(status_code: int, response_body: bytearray) -> str:
     base = f"HTTP {status_code}"
     try:
         payload = json.loads(response_body)
-    except ValueError:
+    except ValueError, RecursionError:
         return base
 
     if not isinstance(payload, dict):
@@ -158,7 +158,7 @@ def _fetch_and_build_popular_articles(
 
         try:
             payload = json.loads(response_body)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             safe_url = _sanitize_url_for_error(api_url)
             raise PopularApiError(f"Invalid JSON response from {safe_url}") from exc
 

@@ -3,6 +3,7 @@ import gzip
 import json
 import logging
 from collections.abc import Iterator
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -472,6 +473,50 @@ def test_fetch_popular_articles_non_200_raises_popular_api_error(
             assert body["code"] in message
         if isinstance(body.get("message"), str):
             assert body["message"] in message
+
+
+# spectra-scenario: fetch-popular-articles / Non-200 JSON recursion error falls back to HTTP status
+def test_fetch_popular_articles_non_200_json_recursion_error_falls_back_to_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a JSON recursion error falls back to the HTTP status message."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(502, content=b'{"code":"ERR","message":"bad"}')
+    )
+
+    json_loads = Mock(side_effect=RecursionError("Stack overflow while decoding JSON"))
+    monkeypatch.setattr("github_profile.fetchers.popular.json.loads", json_loads)
+
+    with _mock_client(transport) as client:
+        with pytest.raises(PopularApiError) as exc_info:
+            fetch_popular_articles(client=client)
+
+    json_loads.assert_called_once()
+    assert str(exc_info.value) == "Popular API request failed (HTTP 502)"
+
+
+# spectra-scenario: fetch-popular-articles / HTTP 200 JSON recursion error raises sanitized PopularApiError
+def test_fetch_popular_articles_http_200_json_recursion_error_raises_sanitized_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a JSON recursion error raises a sanitized PopularApiError."""
+    api_url = "https://user:secret@example.com/api?token=abc#section"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b"{}"))
+
+    json_loads = Mock(side_effect=RecursionError("Stack overflow while decoding JSON"))
+    monkeypatch.setattr("github_profile.fetchers.popular.json.loads", json_loads)
+
+    with _mock_client(transport) as client:
+        with pytest.raises(PopularApiError) as exc_info:
+            fetch_popular_articles(api_url, client=client)
+
+    json_loads.assert_called_once()
+
+    message = str(exc_info.value)
+    assert message == "Invalid JSON response from https://example.com/api"
+    assert isinstance(exc_info.value.__cause__, RecursionError)
+    assert "secret" not in message
+    assert "token=abc" not in message
 
 
 # spectra-scenario: fetch-popular-articles / Credential-bearing API URL omitted from invalid JSON errors
