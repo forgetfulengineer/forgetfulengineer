@@ -521,6 +521,7 @@ def test_fetch_latest_articles_cover_unfollowed_3xx_recovers_on_retry() -> None:
 
 
 # spectra-scenario: fetch-latest-articles / HTTP redirect response followed
+# spectra-scenario: fetch-latest-articles / Follow an HTTP redirect to the Atom feed
 def test_fetch_latest_articles_follows_http_redirects() -> None:
     """Verify 3xx redirect responses are followed to fetch and parse the target Atom feed."""
     redirect_target = "https://cdn.forgetfulengineer.github.io/atom.xml"

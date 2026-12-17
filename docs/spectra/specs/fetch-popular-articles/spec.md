@@ -1,0 +1,231 @@
+# fetch-popular-articles Specification
+
+## Purpose
+
+Fetches monthly popular article rankings from the Popular API, validates the response, normalizes and deduplicates article paths into canonical `/<segments>/` strings, and returns up to 5 `PopularArticle` models in original API order for downstream metadata enrichment.
+
+## Requirements
+
+### Requirement: Fetch Popular API over HTTP
+The fetcher SHALL retrieve popular posts from the configured Popular API endpoint (defaulting to `https://forgetfulengineer-ga-data.netlify.app/api/popular-posts`) using `httpx` and following HTTP redirects one response at a time, validating each response before requesting its redirect target, accepting an optional injected `httpx.Client` for reuse and testability and creating a short-lived `httpx.Client(timeout=timeout)` when `client` is `None`. The fetcher SHALL validate `limit > 0` and `timeout > 0`, raising `ValueError` otherwise. The fetcher SHALL send `Accept-Encoding: identity` and SHALL reject a response with a `Content-Encoding` value other than `identity` before reading its body. It SHALL read the response body with undecoded raw response bytes and SHALL NOT accumulate more than 1 MiB (1,048,576 bytes). If `Content-Length` is a valid integer greater than 1 MiB, the fetcher SHALL raise `PopularApiError` before reading the body. If `Content-Length` is missing or invalid, the fetcher SHALL enforce the same limit against bytes yielded by raw response streaming; when the body would exceed 1 MiB, the fetcher SHALL stop reading and raise `PopularApiError` without adding the over-limit chunk to the accumulated body. The limit SHALL apply to both HTTP 200 and non-200 responses. On HTTP 200 responses within the limit, the fetcher SHALL parse the JSON payload, verify that the root value is an object with `code == "SUCCESS"`, `data` is an object, and `data.month` is a list. On non-200 responses within the limit, invalid JSON, unexpected payload structures, or `code != "SUCCESS"`, the fetcher SHALL raise `PopularApiError` without assuming optional error fields (`code`, `message`, `data`, `errors`) are present. Non-200 JSON error details SHALL be parsed only from the bounded response bytes. For invalid JSON responses, the error message SHALL include only the configured URL's scheme, hostname (including port), and path, omitting userinfo, query, and fragment; if that URL cannot be safely parsed for display, it SHALL use a fixed redacted placeholder and SHALL NOT expose the raw URL. For non-200 JSON error bodies, non-empty string `code` and `message` fields SHALL be represented with `!r`, so embedded newline and carriage return characters appear escaped rather than as literal line breaks. On network connection failures or request timeouts, the fetcher SHALL propagate `httpx.RequestError`.
+
+#### Scenario: Successful HTTP 200 fetch and parse
+- **GIVEN** an HTTP client returning `200 OK` with `code == "SUCCESS"` and a valid `data.month` list, no `Content-Encoding` or `Content-Encoding: identity`, and a raw response body at most 1 MiB
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it returns a list of validated `PopularArticle` instances
+
+#### Scenario: Non-200 API error response with optional fields
+- **GIVEN** an HTTP client returning a non-200 status (such as `404`, `403`, `405`, or `500`) with a JSON error body containing `code` and `message` (or omitting optional fields such as `errors` or `data`), or returning a non-JSON body, with no `Content-Encoding` or `Content-Encoding: identity` and a raw response body at most 1 MiB
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it raises `PopularApiError` including the HTTP status code and any available API error `code`/`message`
+
+#### Scenario: Business error code on HTTP 200 or malformed JSON payload
+- **GIVEN** an HTTP client returning `200 OK` with `code != "SUCCESS"`, invalid JSON bytes, or a payload where `data` or `data.month` has an unexpected type, with no `Content-Encoding` or `Content-Encoding: identity` and a raw response body at most 1 MiB
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it raises `PopularApiError` instead of returning an empty list
+
+#### Scenario: Reject response with Content-Length above the limit
+- **GIVEN** an HTTP response with a valid `Content-Length` greater than 1 MiB and no unsupported `Content-Encoding`
+- **WHEN** `fetch_popular_articles` receives the response
+- **THEN** it raises `PopularApiError` before reading the response body, for both HTTP 200 and non-200 statuses
+
+#### Scenario: Reject streamed body above the limit without Content-Length
+- **GIVEN** an HTTP response without a valid `Content-Length`, with no `Content-Encoding` or `Content-Encoding: identity`, whose raw streamed body exceeds 1 MiB
+- **WHEN** `fetch_popular_articles` reads the response
+- **THEN** it stops reading when the next raw chunk would exceed the limit and raises `PopularApiError` without parsing or retaining that over-limit chunk
+
+#### Scenario: Reject compressed response before reading its body
+- **GIVEN** an HTTP response with `Content-Encoding: gzip` or another value other than `identity`
+- **WHEN** `fetch_popular_articles` receives the response headers
+- **THEN** it raises `PopularApiError` without reading the response body
+
+#### Scenario: Credential-bearing API URL omitted from invalid JSON errors
+- **GIVEN** an HTTP client returning invalid JSON for `https://user:secret@example.com/api?token=abc#section` with no `Content-Encoding` or `Content-Encoding: identity` and a raw response body at most 1 MiB
+- **WHEN** `fetch_popular_articles` raises `PopularApiError`
+- **THEN** the exception message includes `https://example.com/api` and excludes `user`, `secret`, `token=abc`, and `section`
+- **AND** if the URL cannot be safely parsed for display, the exception message excludes the raw URL
+
+#### Scenario: Control characters in non-200 API fields are escaped
+- **GIVEN** a non-200 JSON response with `code` equal to `ERR\nFAKE` and `message` equal to `bad\r\nline`, no `Content-Encoding` or `Content-Encoding: identity`, and a raw response body at most 1 MiB
+- **WHEN** `fetch_popular_articles` raises `PopularApiError`
+- **THEN** the exception message includes the escaped representations `ERR\\nFAKE` and `bad\\r\\nline`
+- **AND** the exception message contains no literal newline or carriage return from those fields
+
+#### Scenario: Connection failure or timeout
+- **GIVEN** an HTTP client raising `httpx.ConnectError` or `httpx.TimeoutException`
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** the `httpx.RequestError` propagates to the caller
+
+
+#### Scenario: Follow a valid redirect after checking each response
+- **GIVEN** an HTTP client returning a redirect response with a valid bounded identity-encoded body and a final `200 OK` Popular API payload with `code == "SUCCESS"`
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it checks and closes the redirect response before requesting its target, then returns validated `PopularArticle` instances from the final response
+
+#### Scenario: Reject oversized Content-Length on an intermediate redirect response
+- **GIVEN** an HTTP client returning a redirect response with a valid `Content-Length` greater than 1 MiB
+- **WHEN** `fetch_popular_articles` receives that response
+- **THEN** it raises `PopularApiError` before reading its body and does not request the redirect target
+
+#### Scenario: Reject an oversized streamed intermediate redirect response
+- **GIVEN** an HTTP client returning a redirect response without a valid `Content-Length` whose raw streamed body exceeds 1 MiB
+- **WHEN** `fetch_popular_articles` reads that response
+- **THEN** it raises `PopularApiError` without retaining the over-limit chunk and does not request the redirect target
+
+#### Scenario: Reject unsupported encoding on an intermediate redirect response
+- **GIVEN** an HTTP client returning a redirect response with `Content-Encoding: gzip`
+- **WHEN** `fetch_popular_articles` receives its response headers
+- **THEN** it raises `PopularApiError` without reading the body and does not request the redirect target
+
+#### Scenario: Enforce configured redirect limit with HTTPX error semantics
+- **GIVEN** an HTTP client returning more redirect responses than its configured `max_redirects`
+- **WHEN** `fetch_popular_articles` processes the redirect chain
+- **THEN** it raises `httpx.TooManyRedirects` and does not issue a request beyond the configured limit
+
+#### Scenario: Close each redirect response before requesting the next hop
+- **GIVEN** an HTTP client returning a valid bounded redirect response followed by a final valid response
+- **WHEN** `fetch_popular_articles` follows the redirect
+- **THEN** the redirect response is closed before the client sends the next request
+
+
+<!-- @trace
+source: validate-popular-redirect-hops
+updated: 2026-12-17
+code:
+  - src/github_profile/fetchers/popular.py
+tests:
+  - tests/test_popular_fetcher.py
+-->
+
+---
+### Requirement: Extract top monthly popular articles in original order
+The fetcher SHALL read only `data.month` from the Popular API response, preserve the exact order returned by the API without re-sorting, ignore `data.allTime`, exclude `pageviews` from the output, skip invalid or duplicate entries, and return at most `limit` (default `5`) `PopularArticle` instances with contiguous `rank` values starting at `1`.
+
+#### Scenario: Preserve API order, limit to 5, and assign 1-based contiguous rank
+- **GIVEN** `data.month` containing more than 5 valid unique articles and `data.allTime` containing different articles
+- **WHEN** `fetch_popular_articles` runs with default `limit=5`
+- **THEN** it returns exactly the first 5 unique valid articles from `data.month` in their original API order with `rank` `1` through `5`, ignores `data.allTime`, and omits `pageviews`
+
+##### Example: Top 5 extraction and contiguous ranking after skipping invalid/duplicate entries
+- **GIVEN** `data.month` entries in order: `("/AI/post-1/", 10)`, `("", 50)`, `("AI/post-1", 40)`, `("/Backend/post-2/", 30)`, `("/Other/post-3/", 20)`, `("/AI/post-4/", 15)`, `("/AI/post-5/", 12)`, `("/AI/post-6/", 8)`
+- **WHEN** `fetch_popular_articles` runs with `limit=5`
+- **THEN** output is `PopularArticle(path="/AI/post-1/", rank=1)`, `PopularArticle(path="/Backend/post-2/", rank=2)`, `PopularArticle(path="/Other/post-3/", rank=3)`, `PopularArticle(path="/AI/post-4/", rank=4)`, `PopularArticle(path="/AI/post-5/", rank=5)`
+
+#### Scenario: Empty monthly list returns empty list
+- **GIVEN** an HTTP 200 `SUCCESS` response where `data.month` is `[]`
+- **WHEN** `fetch_popular_articles` runs
+- **THEN** it returns `[]`
+
+
+<!-- @trace
+source: fetch-popular-articles
+updated: 2026-12-08
+code:
+  - src/github_profile/fetchers/__init__.py
+  - src/github_profile/fetchers/popular.py
+  - src/github_profile/models/__init__.py
+  - src/github_profile/models/popular_article.py
+tests:
+  - tests/test_popular_article_model.py
+  - tests/test_popular_fetcher.py
+-->
+
+---
+### Requirement: Normalize and deduplicate article paths
+The fetcher SHALL normalize each `data.month` item's `path` into a canonical `/<segments>/` format while preserving original character casing and path hierarchy. Normalization SHALL strip surrounding whitespace from the whole input, strip `?query` and `#fragment` components without stripping semicolon parameters (`;`) from path segments, decode percent-encoded characters via `unquote`, collapse repeated internal slashes, re-encode literal `?` and `#` characters within path segments as `%3F` and `%23`, and ensure a single leading `/` and trailing `/`. The fetcher SHALL reject non-string values, empty or root-only paths (`"/"`), full URLs and protocol-relative URLs (any input that has a URL scheme, any non-empty netloc, or a `//` prefix either before or after percent-decoding and whitespace stripping), path traversal segments (`"."` or `".."`), and decoded path segments containing any whitespace character. It SHALL log a warning and skip rejected entries. Whitespace in the query or fragment SHALL NOT cause rejection because those components are removed before path-segment validation. Duplicate entries that resolve to the same normalized `path` SHALL be deduplicated by keeping only the first occurrence.
+
+#### Scenario: Normalize path format variations while preserving case
+- **GIVEN** `data.month` entries with varying leading/trailing slashes, repeated internal slashes, percent-encoding, semicolon parameters, or trailing `?query` / `#fragment`
+- **WHEN** the fetcher normalizes each `path`
+- **THEN** equivalent valid paths resolve to the same `/<segments>/` string with original casing, semicolon parameters, and `%3F` / `%23` segment delimiters preserved and are deduplicated, while full URLs, protocol-relative `//` prefixes, and percent-encoded URL bypasses are rejected and skipped
+
+##### Example: Path normalization and invalid path rejection
+| Raw Input `path` | Expected Normalized `path` | Notes |
+| --- | --- | --- |
+| `"AI/antigravity-ide-conversation-recovery"` | `"/AI/antigravity-ide-conversation-recovery/"` | Missing leading and trailing slashes |
+| `"/Other//Tool/Unix-imestamp-Conversion/"` | `"/Other/Tool/Unix-imestamp-Conversion/"` | Repeated internal slashes collapsed, case preserved |
+| `"/AI/post/?utm_source=github#top"` | `"/AI/post/"` | Query and fragment stripped |
+| `"/AI/%70ost/"` | `"/AI/post/"` | Percent-encoding decoded |
+| `"/AI/post;v=1"` | `"/AI/post;v=1/"` | Trailing semicolon parameter preserved |
+| `"/AI/post%3Bv=1?q=1#top"` | `"/AI/post;v=1/"` | Encoded semicolon decoded while query and fragment stripped |
+| `"/AI/post%3Fx=1/"` | `"/AI/post%3Fx=1/"` | Encoded `?` preserved as `%3F` |
+| `"/AI/post%23top/"` | `"/AI/post%23top/"` | Encoded `#` preserved as `%23` |
+| `""` or `"/"` | skipped (invalid) | Empty or root-only path |
+| `"https://forgetfulengineer.github.io/AI/post/"` | skipped (invalid) | Full URL rejected |
+| `"//Other//Tool/Unix-imestamp-Conversion/"` | skipped (invalid) | Leading `//` prefix rejected |
+| `"//localhost/AI/post/"` | skipped (invalid) | Dotless netloc protocol-relative URL rejected |
+| `"//cdn.example.com/AI/post/"` | skipped (invalid) | Protocol-relative URL with netloc rejected |
+| `"%2F%2Fevil.com/AI/post/"` | skipped (invalid) | Percent-encoded `//` prefix rejected |
+| `"https%3A//evil.com/AI/post/"` | skipped (invalid) | Percent-encoded scheme rejected |
+| `"https%3A%2F%2Fevil.com%2FAI%2Fpost%2F"` | skipped (invalid) | Fully percent-encoded URL rejected |
+| `"/AI/../secret/"` | skipped (invalid) | Path traversal rejected |
+| `"/AI/post%09/"` | skipped (invalid) | Decoded segment contains a tab |
+| `"/AI/post%20/"` | skipped (invalid) | Decoded segment ends with a space |
+
+#### Scenario: Trim surrounding input whitespace and ignore query or fragment whitespace
+- **GIVEN** a path with surrounding input whitespace, or a valid path followed by query or fragment text containing whitespace
+- **WHEN** the fetcher normalizes the path
+- **THEN** it trims only the whole input's surrounding whitespace and removes query or fragment text before validating path segments, returning the canonical path for each valid path
+
+##### Example: Whitespace outside path segments
+| Raw Input `path` | Expected Normalized `path` | Notes |
+| --- | --- | --- |
+| `"  /AI/post/  "` | `"/AI/post/"` | Whole-input surrounding whitespace is stripped |
+| `"/AI/post/?q=two words#section one"` | `"/AI/post/"` | Query and fragment whitespace is outside the path segments |
+
+#### Scenario: Skip paths with whitespace in decoded segments and retain contiguous ranking
+- **GIVEN** `data.month` contains a path with a percent-encoded whitespace character between valid entries
+- **WHEN** `fetch_popular_articles` processes the list
+- **THEN** it logs a warning and skips the invalid path, returns the other valid unique articles in API order, and assigns contiguous ranks starting at `1`
+
+
+<!-- @trace
+source: reject-whitespace-popular-paths
+updated: 2026-12-17
+code:
+  - src/github_profile/fetchers/popular.py
+tests:
+  - tests/test_popular_fetcher.py
+-->
+
+---
+### Requirement: Validate PopularArticle data model
+The `PopularArticle` Pydantic model SHALL define `path` (`str`, minimum length `1`) and `rank` (`int`, >= `1`), and SHALL NOT include `pageviews` or `allTime` fields. After applying its existing surrounding-whitespace stripping, the model SHALL accept `path` only in canonical `/<segments>/` format: the path SHALL start and end with `/`, have length greater than `2`, and contain no repeated slash, query delimiter (`?`), fragment delimiter (`#`), or whitespace. Each segment between slashes SHALL be non-empty and SHALL NOT equal `.` or `..`. Invalid paths SHALL cause model construction to raise Pydantic `ValidationError`; the model SHALL NOT normalize or rewrite the path.
+
+#### Scenario: Valid canonical path and rank
+- **GIVEN** a canonical path such as `/AI/post/` and a rank greater than or equal to `1`
+- **WHEN** `PopularArticle` is instantiated
+- **THEN** it produces a model containing only `path` and `rank` with the supplied canonical path
+
+#### Scenario: Existing surrounding whitespace is stripped before validation
+- **GIVEN** a path value with whitespace only before or after the canonical path `/AI/post/`
+- **WHEN** `PopularArticle` is instantiated
+- **THEN** the surrounding whitespace is stripped and the model stores `/AI/post/`
+
+#### Scenario: Reject non-canonical path forms
+- **GIVEN** a path that is missing a leading slash or trailing slash, has repeated slashes, contains query or fragment delimiters, contains whitespace within the path, contains a `.` or `..` segment, or is only `/`
+- **WHEN** `PopularArticle` is instantiated
+- **THEN** model construction raises Pydantic `ValidationError` without normalizing the path
+
+#### Scenario: Reject empty path or invalid rank
+- **GIVEN** an empty path or a rank less than `1`
+- **WHEN** `PopularArticle` is instantiated
+- **THEN** model construction raises Pydantic `ValidationError`
+
+<!-- @trace
+source: validate-popular-article-canonical-path
+updated: 2026-12-16
+code:
+  - src/github_profile/models/popular_article.py
+tests:
+  - tests/test_popular_article_model.py
+-->
+
+<!-- @trace
+source: validate-popular-article-canonical-path
+updated: 2026-12-16
+code:
+  - src/github_profile/models/popular_article.py
+tests:
+  - tests/test_popular_article_model.py
+-->
