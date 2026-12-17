@@ -300,6 +300,7 @@ def test_fetch_popular_articles_preserves_order_limits_to_5_and_ignores_all_time
 
 
 # spectra-scenario: fetch-popular-articles / Preserve API order, limit to 5, and assign 1-based contiguous rank / Top 5 extraction and contiguous ranking after skipping invalid/duplicate entries
+# spectra-scenario: fetch-popular-articles / Skip paths with whitespace in decoded segments and retain contiguous ranking
 def test_fetch_popular_articles_contiguous_rank_after_skipping_invalid_and_duplicates() -> (
     None
 ):
@@ -308,6 +309,8 @@ def test_fetch_popular_articles_contiguous_rank_after_skipping_invalid_and_dupli
         month=[
             {"path": "/AI/post-1/", "pageviews": 10},
             {"path": "", "pageviews": 50},
+            {"path": "/AI/post%09/", "pageviews": 45},
+            {"path": "/AI/post%20/", "pageviews": 42},
             {"path": "AI/post-1", "pageviews": 40},
             {"path": "/Backend/post-2/", "pageviews": 30},
             {"path": "/Other/post-3/", "pageviews": 20},
@@ -366,6 +369,8 @@ def test_fetch_popular_articles_normalizes_and_deduplicates_equivalent_paths() -
 
 
 # spectra-scenario: fetch-popular-articles / Normalize path format variations while preserving case / Path normalization and invalid path rejection
+# spectra-scenario: fetch-popular-articles / Trim surrounding input whitespace and ignore query or fragment whitespace
+# spectra-scenario: fetch-popular-articles / Trim surrounding input whitespace and ignore query or fragment whitespace / Whitespace outside path segments
 @pytest.mark.parametrize(
     ("raw_path", "expected"),
     [
@@ -396,6 +401,10 @@ def test_fetch_popular_articles_normalizes_and_deduplicates_equivalent_paths() -
         ("https%3A%2F%2Fevil.com%2FAI%2Fpost%2F", None),
         ("/AI/../secret/", None),
         ("/AI/./post/", None),
+        ("/AI/post%09/", None),
+        ("/AI/post%20/", None),
+        ("  /AI/post/  ", "/AI/post/"),
+        ("/AI/post/?q=two words#section one", "/AI/post/"),
     ],
 )
 def test_normalize_popular_path_cases(raw_path: str, expected: str | None) -> None:

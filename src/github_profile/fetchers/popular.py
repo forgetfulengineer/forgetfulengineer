@@ -66,7 +66,10 @@ def normalize_popular_path(raw_path: object) -> str | None:
 
     decoded_path = unquote(parsed.path)
     segments = [segment for segment in decoded_path.split("/") if segment]
-    if not segments or any(segment in {".", ".."} for segment in segments):
+    if not segments or any(
+        segment in {".", ".."} or any(character.isspace() for character in segment)
+        for segment in segments
+    ):
         return None
 
     safe_segments = [
