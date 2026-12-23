@@ -244,6 +244,69 @@ def _fetch_and_build_articles(
     ]
 
 
+def _fetch_articles_by_paths(
+    feed_url: str,
+    paths: set[str],
+    *,
+    client: httpx.Client,
+) -> list[Article]:
+    """Build Articles for exact requested paths found anywhere in the feed."""
+    if not paths:
+        return []
+
+    response = client.get(feed_url, follow_redirects=True)
+    response.raise_for_status()
+    parsed = feedparser.parse(
+        response.content,
+        response_headers=_build_feed_response_headers(response),
+    )
+    entries: dict[str, _ParsedEntry] = {}
+    for raw_entry in parsed.entries:
+        entry = _parse_entry(raw_entry)
+        if entry is not None and urlparse(str(entry.url)).path in paths:
+            entries.setdefault(urlparse(str(entry.url)).path, entry)
+
+    is_non_xml_content_type = isinstance(
+        parsed.get("bozo_exception"), feedparser.NonXMLContentType
+    )
+    has_parse_error = (parsed.bozo and not is_non_xml_content_type) or not parsed.get(
+        "version"
+    )
+    if has_parse_error and not parsed.entries:
+        raise FeedParseError(
+            f"Failed to parse Atom feed from {feed_url}: {parsed.get('bozo_exception')}"
+        )
+
+    return [
+        Article(
+            title=entry.title,
+            url=entry.url,
+            cover=_resolve_cover_url(str(entry.url), client=client),
+            published=entry.published_at.date(),
+            categories=entry.categories,
+            tags=entry.tags,
+        )
+        for path, entry in entries.items()
+        if path in paths
+    ]
+
+
+def fetch_articles_by_paths(
+    paths: list[str],
+    feed_url: str = DEFAULT_ATOM_FEED_URL,
+    *,
+    client: httpx.Client | None = None,
+    timeout: float = 10.0,
+) -> list[Article]:
+    """Fetch full Atom Feed and return Articles for requested exact URL paths."""
+    if timeout <= 0:
+        raise ValueError("timeout must be greater than 0")
+    if client is not None:
+        return _fetch_articles_by_paths(feed_url, set(paths), client=client)
+    with httpx.Client(timeout=timeout) as managed_client:
+        return _fetch_articles_by_paths(feed_url, set(paths), client=managed_client)
+
+
 def fetch_latest_articles(
     feed_url: str = DEFAULT_ATOM_FEED_URL,
     *,

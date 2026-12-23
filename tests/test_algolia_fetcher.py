@@ -1,0 +1,351 @@
+# ruff: noqa: E501
+import json
+from datetime import date
+
+import httpx
+import pytest
+
+from github_profile.fetchers.algolia import (
+    AlgoliaConfigurationError,
+    AlgoliaIntegrationError,
+    resolve_algolia_record,
+    search_algolia_records,
+)
+from github_profile.models.article import Article
+
+
+def _response(results: list[dict[str, object]]) -> dict[str, object]:
+    return {"results": results}
+
+
+# spectra-scenario: fetch-popular-articles / Send the specified slug-only Algolia operation
+# spectra-scenario: fetch-popular-articles / Use the API key supplied by the runtime environment
+def test_search_algolia_records_uses_slug_scoped_multi_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        payload = json.loads(request.content)
+        assert payload["requests"] == [
+            {
+                "indexName": "Forgetful engineer",
+                "query": "Analyzing-Five",
+                "hitsPerPage": 5,
+                "restrictSearchableAttributes": ["slug"],
+                "attributesToRetrieve": [
+                    "title",
+                    "permalink",
+                    "slug",
+                    "categories",
+                    "tags",
+                    "cover",
+                    "date",
+                ],
+            }
+        ]
+        return httpx.Response(
+            200, json=_response([{"hits": [{"slug": "Analyzing-Five"}]}])
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        result = search_algolia_records(["/Other/Analyzing-Five/"], client=client)
+
+    assert result == [[{"slug": "Analyzing-Five"}]]
+    assert (
+        str(captured[0].url) == "https://7zul91xzer-dsn.algolia.net/1/indexes/*/queries"
+    )
+    assert captured[0].headers["X-Algolia-Application-Id"] == "7ZUL91XZER"
+    assert captured[0].headers["X-Algolia-API-Key"] == "search-key"
+
+
+# spectra-scenario: fetch-popular-articles / Split more than 50 operations into ordered batches
+def test_search_algolia_records_skips_empty_and_batches_at_fifty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    batch_sizes: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        count = len(json.loads(request.content)["requests"])
+        batch_sizes.append(count)
+        operations = json.loads(request.content)["requests"]
+        return httpx.Response(
+            200,
+            json=_response(
+                [{"hits": [{"slug": operation["query"]}]} for operation in operations]
+            ),
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert search_algolia_records([], client=client) == []
+        result = search_algolia_records(
+            [f"/Topic/post-{i}/" for i in range(51)], client=client
+        )
+
+    assert batch_sizes == [50, 1]
+    assert len(result) == 51
+    assert [batch[0]["slug"] for batch in result] == [
+        f"post-{index}" for index in range(51)
+    ]
+
+
+# spectra-scenario: fetch-popular-articles / Fail before sending a request when the API key is missing
+def test_search_algolia_records_requires_runtime_environment_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ALGOLIA_SEARCH_API_KEY", raising=False)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json=_response([]))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(AlgoliaConfigurationError, match="ALGOLIA_SEARCH_API_KEY"):
+            search_algolia_records(["/Topic/post/"], client=client)
+
+    assert calls == 0
+
+
+# spectra-scenario: fetch-popular-articles / Surface authentication and permission errors without retry
+@pytest.mark.parametrize("status", [401, 403])
+def test_search_algolia_records_does_not_retry_auth_errors(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(status)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(AlgoliaIntegrationError, match=f"HTTP {status}"):
+            search_algolia_records(["/Topic/post/"], client=client)
+
+    assert calls == 1
+
+
+# spectra-scenario: fetch-popular-articles / Honor Retry-After on HTTP 429
+def test_search_algolia_records_retries_429_using_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    sleeps: list[float] = []
+    monkeypatch.setattr("github_profile.fetchers.algolia.time.sleep", sleeps.append)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "2"})
+        return httpx.Response(200, json=_response([{"hits": []}]))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert search_algolia_records(["/Topic/post/"], client=client) == [[]]
+
+    assert calls == 2
+    assert sleeps == [2.0]
+
+
+# spectra-scenario: fetch-popular-articles / Retry a transient failure a finite number of times
+def test_search_algolia_records_stops_after_three_transient_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    monkeypatch.setattr("github_profile.fetchers.algolia.time.sleep", lambda _: None)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(RuntimeError, match="after 3 attempts"):
+            search_algolia_records(["/Topic/post/"], client=client)
+
+    assert calls == 3
+
+
+# spectra-scenario: fetch-popular-articles / Retry a transient failure a finite number of times
+@pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ReadTimeout])
+def test_search_algolia_records_retries_transport_failures(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    monkeypatch.setattr("github_profile.fetchers.algolia.time.sleep", lambda _: None)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise error_type("temporary transport failure", request=request)
+        return httpx.Response(200, json=_response([{"hits": []}]))
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        assert search_algolia_records(["/Topic/post/"], client=client) == [[]]
+
+    assert calls == 2
+
+
+# spectra-scenario: fetch-popular-articles / Surface malformed batch response
+@pytest.mark.parametrize(
+    "payload", ["not-json", {"unexpected": []}, {"results": [{"hits": "bad"}]}]
+)
+def test_search_algolia_records_rejects_invalid_response_schema(
+    monkeypatch: pytest.MonkeyPatch, payload: object
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if isinstance(payload, str):
+            return httpx.Response(200, text=payload)
+        return httpx.Response(200, json=payload)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(AlgoliaIntegrationError, match="Algolia returned"):
+            search_algolia_records(["/Topic/post/"], client=client)
+
+
+# spectra-scenario: fetch-popular-articles / Accept one hit matching both slug and permalink Path
+# spectra-scenario: fetch-popular-articles / Normalize title, arrays, cover, and Unix date
+def test_resolve_algolia_record_normalizes_record_into_article() -> None:
+    article = resolve_algolia_record(
+        "/Other/Analyzing-Five/",
+        [
+            {
+                "title": "&#91;Develop&#93; Cloud models",
+                "permalink": "https://forgetfulengineer.github.io/Other/Analyzing-Five/",
+                "slug": "Analyzing-Five",
+                "cover": "/gallery/covers/actual-cover.webp",
+                "date": 1774254117,
+                "objectID": "ignored-id",
+                "descriptionStrip": "ignored description",
+            }
+        ],
+    )
+
+    assert isinstance(article, Article)
+    assert article.title == "[Develop] Cloud models"
+    assert (
+        str(article.url) == "https://forgetfulengineer.github.io/Other/Analyzing-Five/"
+    )
+    assert (
+        str(article.cover)
+        == "https://forgetfulengineer.github.io/gallery/covers/actual-cover.webp"
+    )
+    assert article.published == date(2026, 3, 23)
+    assert type(article.published) is date
+    assert article.categories == []
+    assert article.tags == []
+    assert set(article.model_dump()) == {
+        "title",
+        "url",
+        "cover",
+        "published",
+        "categories",
+        "tags",
+    }
+
+
+# spectra-scenario: fetch-popular-articles / Reject case-different permalink Path
+# spectra-scenario: fetch-popular-articles / Reject invalid Unix date or required metadata
+@pytest.mark.parametrize(
+    "hits",
+    [
+        [],
+        [
+            {
+                "title": "Wrong case",
+                "permalink": "https://forgetfulengineer.github.io/other/Analyzing-Five/",
+                "slug": "Analyzing-Five",
+                "cover": "/cover.webp",
+                "date": 1774254117,
+            }
+        ],
+        [
+            {
+                "title": "Invalid date",
+                "permalink": "https://forgetfulengineer.github.io/Other/Analyzing-Five/",
+                "slug": "Analyzing-Five",
+                "cover": "/cover.webp",
+                "date": "not-a-timestamp",
+            }
+        ],
+        [
+            {
+                "title": "Malformed permalink",
+                "permalink": "https://[invalid/Other/Analyzing-Five/",
+                "slug": "Analyzing-Five",
+                "cover": "/cover.webp",
+                "date": 1774254117,
+            }
+        ],
+        [
+            {
+                "title": "Missing cover",
+                "permalink": "https://forgetfulengineer.github.io/Other/Analyzing-Five/",
+                "slug": "Analyzing-Five",
+                "date": 1774254117,
+            }
+        ],
+        [
+            {
+                "title": "",
+                "permalink": "https://forgetfulengineer.github.io/Other/Analyzing-Five/",
+                "slug": "Analyzing-Five",
+                "cover": "/cover.webp",
+                "date": 1774254117,
+            }
+        ],
+    ],
+)
+def test_resolve_algolia_record_rejects_unmatched_or_invalid_hits(
+    hits: list[dict[str, object]],
+) -> None:
+    assert resolve_algolia_record("/Other/Analyzing-Five/", hits) is None
+
+
+# spectra-scenario: fetch-popular-articles / Mark multiple exact hits as a data anomaly
+def test_resolve_algolia_record_rejects_multiple_exact_hits() -> None:
+    hit = {
+        "title": "Cloud models",
+        "permalink": "https://forgetfulengineer.github.io/Other/Analyzing-Five/",
+        "slug": "Analyzing-Five",
+        "cover": "/cover.webp",
+        "date": 1774254117,
+    }
+    assert resolve_algolia_record("/Other/Analyzing-Five/", [hit, hit]) is None
+
+
+# spectra-scenario: fetch-popular-articles / Preserve an absolute cover URL
+def test_resolve_algolia_record_keeps_absolute_cover_url() -> None:
+    article = resolve_algolia_record(
+        "/Other/Analyzing-Five/",
+        [
+            {
+                "title": "Cloud models",
+                "permalink": "https://forgetfulengineer.github.io/Other/Analyzing-Five/",
+                "slug": "Analyzing-Five",
+                "cover": "https://cdn.example.test/covers/actual.webp",
+                "date": 1774254117,
+            }
+        ],
+    )
+    assert article is not None
+    assert str(article.cover) == "https://cdn.example.test/covers/actual.webp"
+
+
+# spectra-scenario: fetch-popular-articles / Use a positive finite request timeout
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_search_algolia_records_rejects_invalid_timeout(timeout: float) -> None:
+    with pytest.raises(AlgoliaConfigurationError, match="positive finite"):
+        search_algolia_records([], timeout=timeout)

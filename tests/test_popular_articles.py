@@ -1,0 +1,97 @@
+# ruff: noqa: E501
+import json
+
+import httpx
+
+from github_profile.fetchers.popular_articles import fetch_popular_article_results
+from github_profile.models.popular_article import PopularArticle
+
+ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Feed</title>
+  <entry>
+    <title>Atom title</title>
+    <link href="https://forgetfulengineer.github.io/Topic/atom-post/"/>
+    <published>2026-11-23T11:04:22Z</published>
+  </entry>
+</feed>
+"""
+
+
+# spectra-scenario: fetch-popular-articles / Query Algolia only for Popular Paths missing from Atom
+# spectra-scenario: fetch-popular-articles / Preserve an unresolved Popular Path
+def test_fetch_popular_article_results_is_atom_first_and_preserves_rank(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "runtime-key")
+    query_slugs: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/atom.xml":
+            return httpx.Response(200, text=ATOM_XML)
+        if request.method != "POST":
+            return httpx.Response(200)
+        payload = json.loads(request.content)
+        query_slugs.extend(item["query"] for item in payload["requests"])
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "hits": [
+                            {
+                                "title": "Algolia title",
+                                "permalink": "https://forgetfulengineer.github.io/Topic/algolia-post/",
+                                "slug": "algolia-post",
+                                "cover": "/cover.webp",
+                                "date": 1774254117,
+                            }
+                        ]
+                    },
+                    {"hits": []},
+                ]
+            },
+        )
+
+    popular = [
+        PopularArticle(path="/Topic/atom-post/", rank=1),
+        PopularArticle(path="/Topic/algolia-post/", rank=2),
+        PopularArticle(path="/Topic/missing-post/", rank=3),
+    ]
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        results = fetch_popular_article_results(popular, client=client)
+
+    assert [(item.path, item.rank) for item in results] == [
+        ("/Topic/atom-post/", 1),
+        ("/Topic/algolia-post/", 2),
+        ("/Topic/missing-post/", 3),
+    ]
+    assert [item.metadata_source for item in results] == ["atom", "algolia", "fallback"]
+    assert [item.article.title if item.article else None for item in results] == [
+        "Atom title",
+        "Algolia title",
+        None,
+    ]
+    assert query_slugs == ["algolia-post", "missing-post"]
+
+
+# spectra-scenario: fetch-popular-articles / Skip Algolia when Atom resolved every Popular Path
+def test_fetch_popular_article_results_skips_algolia_when_all_paths_are_in_atom() -> (
+    None
+):
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.method == "GET" and request.url.path == "/atom.xml":
+            return httpx.Response(200, text=ATOM_XML)
+        return httpx.Response(200)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        results = fetch_popular_article_results(
+            [PopularArticle(path="/Topic/atom-post/", rank=1)], client=client
+        )
+
+    assert len(results) == 1
+    assert results[0].metadata_source == "atom"
+    assert "POST" not in methods

@@ -2,7 +2,11 @@
 import httpx
 import pytest
 
-from github_profile.fetchers.atom import FeedParseError, fetch_latest_articles
+from github_profile.fetchers.atom import (
+    FeedParseError,
+    fetch_articles_by_paths,
+    fetch_latest_articles,
+)
 from github_profile.models.article import Article
 
 MINIMAL_ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
@@ -19,6 +23,37 @@ MINIMAL_ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
 
 def _mock_client(handler: httpx.MockTransport) -> httpx.Client:
     return httpx.Client(transport=handler)
+
+
+# spectra-scenario: fetch-popular-articles / Reuse metadata from anywhere in the complete Atom Feed
+def test_fetch_articles_by_paths_scans_full_feed_and_checks_only_matching_cover() -> (
+    None
+):
+    entries = "".join(
+        f'<entry><title>Post {index}</title><link href="https://forgetfulengineer.github.io/Topic/Post-{index}/"/><published>2026-11-{23 - index:02}T11:00:00Z</published></entry>'
+        for index in range(6)
+    )
+    xml = (
+        f'<feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>{entries}</feed>'
+    )
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return (
+            httpx.Response(200, text=xml)
+            if request.url.path == "/atom.xml"
+            else httpx.Response(200)
+        )
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_articles_by_paths(["/Topic/Post-5/"], client=client)
+
+    assert [article.title for article in articles] == ["Post 5"]
+    assert requests == [
+        "https://forgetfulengineer.github.io/atom.xml",
+        "https://forgetfulengineer.github.io/gallery/covers/Post-5.webp",
+    ]
 
 
 # spectra-scenario: fetch-latest-articles / Successful HTTP 200 fetch and parse
