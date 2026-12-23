@@ -18,10 +18,4 @@ wheels/
 # vscode
 .vscode/
 
-# ai related
-.spectra.yaml
-.agent/
-.agents/
-GEMINI.md
-AGENTS.md
-RTK.md
+.env
