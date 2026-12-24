@@ -432,11 +432,23 @@ def test_fetch_popular_articles_invalid_limit_raises(bad_limit: int) -> None:
         fetch_popular_articles(limit=bad_limit)
 
 
-@pytest.mark.parametrize("bad_timeout", [0.0, -5.0])
+# spectra-scenario: fetch-popular-articles / Reject invalid Popular API timeout before request
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -5.0],
+)
 def test_fetch_popular_articles_invalid_timeout_raises(bad_timeout: float) -> None:
-    """Verify timeout <= 0 raises ValueError."""
-    with pytest.raises(ValueError, match="timeout"):
-        fetch_popular_articles(timeout=bad_timeout)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_success_payload(month=[]))
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="timeout"):
+            fetch_popular_articles(client=client, timeout=bad_timeout)
+
+    assert requests == []
 
 
 # spectra-scenario: fetch-popular-articles / Preserve API order, limit to 5, and assign 1-based contiguous rank

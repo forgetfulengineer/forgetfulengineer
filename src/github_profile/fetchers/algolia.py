@@ -57,7 +57,11 @@ def _build_operation(path: str) -> dict[str, Any]:
 
 
 def _search_batch(
-    operations: list[dict[str, Any]], *, client: httpx.Client, api_key: str
+    operations: list[dict[str, Any]],
+    *,
+    client: httpx.Client,
+    api_key: str,
+    timeout: float,
 ) -> list[list[dict[str, Any]]]:
     headers = {
         "X-Algolia-Application-Id": ALGOLIA_APP_ID,
@@ -71,6 +75,7 @@ def _search_batch(
                 ALGOLIA_ENDPOINT,
                 headers=headers,
                 json={"requests": operations},
+                timeout=timeout,
             )
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             if attempt + 1 == MAX_ATTEMPTS:
@@ -132,7 +137,7 @@ def _retry_after_seconds(value: str | None) -> float | None:
 
 
 def _search_records(
-    paths: list[str], *, client: httpx.Client
+    paths: list[str], *, client: httpx.Client, timeout: float
 ) -> list[list[dict[str, Any]]]:
     if not paths:
         return []
@@ -145,7 +150,9 @@ def _search_records(
     records: list[list[dict[str, Any]]] = []
     for start in range(0, len(operations), MAX_QUERIES_PER_REQUEST):
         batch = operations[start : start + MAX_QUERIES_PER_REQUEST]
-        records.extend(_search_batch(batch, client=client, api_key=api_key))
+        records.extend(
+            _search_batch(batch, client=client, api_key=api_key, timeout=timeout)
+        )
     return records
 
 
@@ -161,7 +168,7 @@ def search_algolia_records(
     if not paths:
         return []
     with httpx.Client(timeout=timeout, transport=transport) as managed_client:
-        return _search_records(paths, client=managed_client)
+        return _search_records(paths, client=managed_client, timeout=timeout)
 
 
 def resolve_algolia_record(

@@ -2,7 +2,9 @@
 import json
 
 import httpx
+import pytest
 
+import github_profile.fetchers.popular_articles as popular_articles_fetcher
 from github_profile.fetchers.popular_articles import fetch_popular_article_results
 from github_profile.models.popular_article import PopularArticle
 
@@ -16,6 +18,68 @@ ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
   </entry>
 </feed>
 """
+
+
+# spectra-scenario: fetch-popular-articles / Reject non-finite or non-positive timeout before Atom request
+@pytest.mark.parametrize(
+    "timeout",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -1.0],
+)
+def test_fetch_popular_article_results_rejects_invalid_timeout_before_fetchers(
+    monkeypatch: pytest.MonkeyPatch, timeout: float
+) -> None:
+    calls: list[str] = []
+
+    def atom_fetcher(*args, **kwargs):
+        calls.append("atom")
+        return []
+
+    def algolia_fetcher(*args, **kwargs):
+        calls.append("algolia")
+        return []
+
+    monkeypatch.setattr(
+        popular_articles_fetcher, "fetch_articles_by_paths", atom_fetcher
+    )
+    monkeypatch.setattr(
+        popular_articles_fetcher, "search_algolia_records", algolia_fetcher
+    )
+
+    with pytest.raises(ValueError, match="timeout must be a positive finite value"):
+        fetch_popular_article_results(
+            [PopularArticle(path="/Topic/post/", rank=1)], timeout=timeout
+        )
+
+    assert calls == []
+
+
+# spectra-scenario: fetch-popular-articles / Forward a valid timeout through the coordinator
+def test_fetch_popular_article_results_forwards_valid_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeouts: list[float] = []
+
+    def atom_fetcher(*args, timeout: float, **kwargs):
+        timeouts.append(timeout)
+        return []
+
+    def algolia_fetcher(paths, *, timeout: float, **kwargs):
+        timeouts.append(timeout)
+        return [[] for _ in paths]
+
+    monkeypatch.setattr(
+        popular_articles_fetcher, "fetch_articles_by_paths", atom_fetcher
+    )
+    monkeypatch.setattr(
+        popular_articles_fetcher, "search_algolia_records", algolia_fetcher
+    )
+
+    results = fetch_popular_article_results(
+        [PopularArticle(path="/Topic/post/", rank=1)], timeout=2.75
+    )
+
+    assert len(results) == 1
+    assert timeouts == [2.75, 2.75]
 
 
 # spectra-scenario: fetch-popular-articles / Query Algolia only for Popular Paths missing from Atom

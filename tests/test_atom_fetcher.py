@@ -56,6 +56,48 @@ def test_fetch_articles_by_paths_scans_full_feed_and_checks_only_matching_cover(
     ]
 
 
+# spectra-scenario: fetch-popular-articles / Reject non-finite or non-positive timeout before Atom request
+@pytest.mark.parametrize(
+    "timeout",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -1.0],
+)
+def test_fetch_articles_by_paths_rejects_invalid_timeout_before_request(
+    timeout: float,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=MINIMAL_ATOM_XML)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="timeout must be a positive finite value"):
+            fetch_articles_by_paths(["/test-post/"], client=client, timeout=timeout)
+
+    assert requests == []
+
+
+# spectra-scenario: fetch-latest-articles / Reject invalid latest Atom timeout before request
+@pytest.mark.parametrize(
+    "timeout",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -1.0],
+)
+def test_fetch_latest_articles_rejects_invalid_timeout_before_request(
+    timeout: float,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=MINIMAL_ATOM_XML)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="timeout must be a positive finite value"):
+            fetch_latest_articles(client=client, timeout=timeout)
+
+    assert requests == []
+
+
 # spectra-scenario: fetch-latest-articles / Successful HTTP 200 fetch and parse
 def test_fetch_latest_articles_http_200_success() -> None:
     """Verify HTTP 200 Atom XML is fetched, parsed, and returned as Article list."""

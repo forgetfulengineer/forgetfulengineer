@@ -1,4 +1,5 @@
 import logging
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import urljoin, urlparse
@@ -299,8 +300,8 @@ def fetch_articles_by_paths(
     timeout: float = 10.0,
 ) -> list[Article]:
     """Fetch full Atom Feed and return Articles for requested exact URL paths."""
-    if timeout <= 0:
-        raise ValueError("timeout must be greater than 0")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite value")
     if client is not None:
         return _fetch_articles_by_paths(feed_url, set(paths), client=client)
     with httpx.Client(timeout=timeout) as managed_client:
@@ -317,8 +318,8 @@ def fetch_latest_articles(
     """Fetch, parse, normalize, validate, and return the latest articles."""
     if limit <= 0:
         raise ValueError("limit must be greater than 0")
-    if timeout <= 0:
-        raise ValueError("timeout must be greater than 0")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite value")
 
     if client is not None:
         return _fetch_and_build_articles(feed_url, client=client, limit=limit)

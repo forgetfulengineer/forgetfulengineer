@@ -400,7 +400,52 @@ def test_resolve_algolia_record_keeps_absolute_cover_url() -> None:
 
 
 # spectra-scenario: fetch-popular-articles / Use a positive finite request timeout
-@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
-def test_search_algolia_records_rejects_invalid_timeout(timeout: float) -> None:
+# spectra-scenario: fetch-popular-articles / Reject invalid Algolia timeout before request
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("-inf"), float("nan")])
+def test_search_algolia_records_rejects_invalid_timeout(
+    monkeypatch: pytest.MonkeyPatch, timeout: float
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_response([{"hits": []}]))
+
     with pytest.raises(AlgoliaConfigurationError, match="positive finite"):
-        search_algolia_records([], timeout=timeout)
+        search_algolia_records(
+            ["/Topic/post/"], transport=httpx.MockTransport(handler), timeout=timeout
+        )
+
+    assert requests == []
+
+
+# spectra-scenario: fetch-popular-articles / Apply the supplied timeout to every Algolia attempt
+def test_search_algolia_records_passes_timeout_to_every_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    request_timeouts: list[float | None] = []
+    attempts = 0
+    original_post = httpx.Client.post
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, headers={"Retry-After": "0"})
+        return httpx.Response(200, json=_response([{"hits": []}]))
+
+    def record_post(client: httpx.Client, url: str, **kwargs: object) -> httpx.Response:
+        timeout = kwargs.get("timeout")
+        request_timeouts.append(timeout if isinstance(timeout, float) else None)
+        return original_post(client, url, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "post", record_post)
+    result = search_algolia_records(
+        ["/Topic/post/"], transport=httpx.MockTransport(handler), timeout=2.5
+    )
+
+    assert result == [[]]
+    assert attempts == 2
+    assert request_timeouts == [2.5, 2.5]

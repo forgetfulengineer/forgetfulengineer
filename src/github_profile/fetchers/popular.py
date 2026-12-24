@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 from contextlib import closing
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -241,8 +242,8 @@ def fetch_popular_articles(
     """Fetch, validate, normalize, and deduplicate monthly popular articles."""
     if limit <= 0:
         raise ValueError("limit must be greater than 0")
-    if timeout <= 0:
-        raise ValueError("timeout must be greater than 0")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite value")
 
     if client is not None:
         return _fetch_and_build_popular_articles(api_url, client=client, limit=limit)

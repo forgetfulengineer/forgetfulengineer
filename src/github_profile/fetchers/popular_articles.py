@@ -1,5 +1,6 @@
 """Resolve monthly popular article metadata from Atom first, then Algolia."""
 
+import math
 from urllib.parse import urlsplit
 
 import httpx
@@ -22,8 +23,8 @@ def fetch_popular_article_results(
     timeout: float = 10.0,
 ) -> list[PopularArticleResult]:
     """Return ranked resolution results while querying Algolia only for Atom misses."""
-    if timeout <= 0:
-        raise ValueError("timeout must be greater than 0")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite value")
     if not popular_articles:
         return []
 

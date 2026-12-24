@@ -410,3 +410,95 @@ The Algolia fetcher SHALL use a positive finite request timeout and SHALL retry 
 - **WHEN** the Algolia fetcher starts a lookup
 - **THEN** it raises an integration-level configuration error before sending an Algolia request
 - **AND** it does not log an API key value
+
+---
+### Requirement: Validate popular article resolution timeout before requests
+
+The popular article coordinator and Atom fetcher SHALL reject a timeout that is not finite or is less than or equal to zero before sending any HTTP request. They SHALL raise ValueError for NaN, positive infinity, negative infinity, zero, and negative values. For a valid finite positive timeout, the coordinator SHALL pass the same value to the Atom fetcher and Algolia fetcher.
+
+#### Scenario: Reject non-finite or non-positive timeout before Atom request
+
+- **GIVEN** the coordinator or Atom fetcher receives NaN, positive infinity, negative infinity, zero, or a negative timeout
+- **WHEN** the function is called
+- **THEN** it raises ValueError before sending an HTTP request
+
+#### Scenario: Forward a valid timeout through the coordinator
+
+- **GIVEN** the coordinator receives a finite positive timeout
+- **WHEN** it invokes the Atom and Algolia fetchers
+- **THEN** each fetcher receives the same timeout value
+
+
+<!-- @trace
+source: enforce-finite-popular-fetch-timeouts
+updated: 2026-12-24
+code:
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/fetchers/popular_articles.py
+  - src/github_profile/fetchers/algolia.py
+  - src/github_profile/fetchers/popular.py
+tests:
+  - tests/test_popular_fetcher.py
+  - tests/test_algolia_fetcher.py
+  - tests/test_atom_fetcher.py
+  - tests/test_popular_articles.py
+-->
+
+---
+### Requirement: Apply the validated timeout to every Algolia request
+
+The Algolia fetcher SHALL reject NaN, positive infinity, negative infinity, zero, and negative timeout values with AlgoliaConfigurationError before sending a request. For each Algolia HTTP request, including retries, it SHALL pass the finite positive timeout supplied to search_algolia_records as the request timeout. It SHALL retain its managed HTTPX client and transport injection behavior.
+
+#### Scenario: Reject invalid Algolia timeout before request
+
+- **GIVEN** search_algolia_records receives NaN, positive infinity, negative infinity, zero, or a negative timeout
+- **WHEN** the fetcher is called
+- **THEN** it raises AlgoliaConfigurationError before sending an HTTP request
+
+#### Scenario: Apply the supplied timeout to every Algolia attempt
+
+- **GIVEN** search_algolia_records receives a finite positive timeout and the Algolia request requires one or more retries
+- **WHEN** the fetcher sends each request attempt
+- **THEN** every attempt uses the exact finite positive timeout supplied to the public function
+
+
+<!-- @trace
+source: enforce-finite-popular-fetch-timeouts
+updated: 2026-12-24
+code:
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/fetchers/popular_articles.py
+  - src/github_profile/fetchers/algolia.py
+  - src/github_profile/fetchers/popular.py
+tests:
+  - tests/test_popular_fetcher.py
+  - tests/test_algolia_fetcher.py
+  - tests/test_atom_fetcher.py
+  - tests/test_popular_articles.py
+-->
+
+---
+### Requirement: Reject non-finite Popular API timeout before requests
+
+The Popular API fetcher SHALL reject a timeout that is not finite or is less than or equal to zero before sending any HTTP request. It SHALL raise ValueError for NaN, positive infinity, negative infinity, zero, and negative values.
+
+#### Scenario: Reject invalid Popular API timeout before request
+
+- **GIVEN** fetch_popular_articles receives NaN, positive infinity, negative infinity, zero, or a negative timeout
+- **WHEN** the fetcher is called with an HTTP client
+- **THEN** it raises ValueError before sending an HTTP request
+
+<!-- @trace
+source: enforce-finite-popular-fetch-timeouts
+updated: 2026-12-24
+code:
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/fetchers/popular_articles.py
+  - src/github_profile/fetchers/algolia.py
+  - src/github_profile/fetchers/popular.py
+tests:
+  - tests/test_popular_fetcher.py
+  - tests/test_algolia_fetcher.py
+  - tests/test_atom_fetcher.py
+  - tests/test_popular_articles.py
+-->
