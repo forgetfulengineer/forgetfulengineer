@@ -50,8 +50,9 @@ def test_search_algolia_records_uses_slug_scoped_multi_queries(
             200, json=_response([{"hits": [{"slug": "Analyzing-Five"}]}])
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        result = search_algolia_records(["/Other/Analyzing-Five/"], client=client)
+    result = search_algolia_records(
+        ["/Other/Analyzing-Five/"], transport=httpx.MockTransport(handler)
+    )
 
     assert result == [[{"slug": "Analyzing-Five"}]]
     assert (
@@ -79,11 +80,11 @@ def test_search_algolia_records_skips_empty_and_batches_at_fifty(
             ),
         )
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        assert search_algolia_records([], client=client) == []
-        result = search_algolia_records(
-            [f"/Topic/post-{i}/" for i in range(51)], client=client
-        )
+    assert search_algolia_records([], transport=httpx.MockTransport(handler)) == []
+    result = search_algolia_records(
+        [f"/Topic/post-{i}/" for i in range(51)],
+        transport=httpx.MockTransport(handler),
+    )
 
     assert batch_sizes == [50, 1]
     assert len(result) == 51
@@ -104,9 +105,8 @@ def test_search_algolia_records_requires_runtime_environment_key(
         calls += 1
         return httpx.Response(200, json=_response([]))
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(AlgoliaConfigurationError, match="ALGOLIA_SEARCH_API_KEY"):
-            search_algolia_records(["/Topic/post/"], client=client)
+    with pytest.raises(AlgoliaConfigurationError, match="ALGOLIA_SEARCH_API_KEY"):
+        search_algolia_records(["/Topic/post/"], transport=httpx.MockTransport(handler))
 
     assert calls == 0
 
@@ -124,9 +124,8 @@ def test_search_algolia_records_does_not_retry_auth_errors(
         calls += 1
         return httpx.Response(status)
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(AlgoliaIntegrationError, match=f"HTTP {status}"):
-            search_algolia_records(["/Topic/post/"], client=client)
+    with pytest.raises(AlgoliaIntegrationError, match=f"HTTP {status}"):
+        search_algolia_records(["/Topic/post/"], transport=httpx.MockTransport(handler))
 
     assert calls == 1
 
@@ -147,8 +146,9 @@ def test_search_algolia_records_retries_429_using_retry_after(
             return httpx.Response(429, headers={"Retry-After": "2"})
         return httpx.Response(200, json=_response([{"hits": []}]))
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        assert search_algolia_records(["/Topic/post/"], client=client) == [[]]
+    assert search_algolia_records(
+        ["/Topic/post/"], transport=httpx.MockTransport(handler)
+    ) == [[]]
 
     assert calls == 2
     assert sleeps == [2.0]
@@ -167,9 +167,8 @@ def test_search_algolia_records_stops_after_three_transient_failures(
         calls += 1
         return httpx.Response(503)
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(RuntimeError, match="after 3 attempts"):
-            search_algolia_records(["/Topic/post/"], client=client)
+    with pytest.raises(RuntimeError, match="after 3 attempts"):
+        search_algolia_records(["/Topic/post/"], transport=httpx.MockTransport(handler))
 
     assert calls == 3
 
@@ -190,8 +189,9 @@ def test_search_algolia_records_retries_transport_failures(
             raise error_type("temporary transport failure", request=request)
         return httpx.Response(200, json=_response([{"hits": []}]))
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        assert search_algolia_records(["/Topic/post/"], client=client) == [[]]
+    assert search_algolia_records(
+        ["/Topic/post/"], transport=httpx.MockTransport(handler)
+    ) == [[]]
 
     assert calls == 2
 
@@ -210,12 +210,11 @@ def test_search_algolia_records_rejects_invalid_response_schema(
             return httpx.Response(200, text=payload)
         return httpx.Response(200, json=payload)
 
-    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        with pytest.raises(AlgoliaIntegrationError, match="Algolia returned"):
-            search_algolia_records(["/Topic/post/"], client=client)
+    with pytest.raises(AlgoliaIntegrationError, match="Algolia returned"):
+        search_algolia_records(["/Topic/post/"], transport=httpx.MockTransport(handler))
 
 
-# spectra-scenario: fetch-popular-articles / Accept one hit matching both slug and permalink Path
+# spectra-scenario: fetch-popular-articles / Accept one hit matching the expected HTTPS origin and path
 # spectra-scenario: fetch-popular-articles / Normalize title, arrays, cover, and Unix date
 def test_resolve_algolia_record_normalizes_record_into_article() -> None:
     article = resolve_algolia_record(
@@ -254,6 +253,62 @@ def test_resolve_algolia_record_normalizes_record_into_article() -> None:
         "categories",
         "tags",
     }
+
+
+# spectra-scenario: fetch-popular-articles / Accept one hit matching the expected HTTPS origin and path
+def test_resolve_algolia_record_accepts_explicit_default_https_port() -> None:
+    article = resolve_algolia_record(
+        "/Other/Analyzing-Five/",
+        [
+            {
+                "title": "Cloud models",
+                "permalink": "https://forgetfulengineer.github.io:443/Other/Analyzing-Five/",
+                "slug": "Analyzing-Five",
+                "cover": "/cover.webp",
+                "date": 1774254117,
+            }
+        ],
+    )
+
+    assert article is not None
+    assert str(article.url).endswith("/Other/Analyzing-Five/")
+
+
+# spectra-scenario: fetch-popular-articles / Reject same path on another host
+# spectra-scenario: fetch-popular-articles / Reject non-HTTPS permalink
+# spectra-scenario: fetch-popular-articles / Reject permalink with userinfo
+# spectra-scenario: fetch-popular-articles / Reject non-default port
+# spectra-scenario: fetch-popular-articles / Reject malformed permalink
+@pytest.mark.parametrize(
+    "permalink",
+    [
+        "https://external.example.test/Other/Analyzing-Five/",
+        "http://forgetfulengineer.github.io/Other/Analyzing-Five/",
+        "https://user:secret@forgetfulengineer.github.io/Other/Analyzing-Five/",
+        "https://forgetfulengineer.github.io:8443/Other/Analyzing-Five/",
+        "https://forgetfulengineer.github.io:0/Other/Analyzing-Five/",
+        "https://forgetfulengineer.github.io:invalid/Other/Analyzing-Five/",
+        "https://[invalid/Other/Analyzing-Five/",
+    ],
+)
+def test_resolve_algolia_record_rejects_permalink_outside_site_origin(
+    permalink: str,
+) -> None:
+    assert (
+        resolve_algolia_record(
+            "/Other/Analyzing-Five/",
+            [
+                {
+                    "title": "Cloud models",
+                    "permalink": permalink,
+                    "slug": "Analyzing-Five",
+                    "cover": "/cover.webp",
+                    "date": 1774254117,
+                }
+            ],
+        )
+        is None
+    )
 
 
 # spectra-scenario: fetch-popular-articles / Reject case-different permalink Path

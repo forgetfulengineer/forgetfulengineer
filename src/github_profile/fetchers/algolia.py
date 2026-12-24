@@ -152,15 +152,15 @@ def _search_records(
 def search_algolia_records(
     paths: list[str],
     *,
-    client: httpx.Client | None = None,
+    transport: httpx.BaseTransport | None = None,
     timeout: float = 10.0,
 ) -> list[list[dict[str, Any]]]:
     """Search one slug-scoped operation per path and preserve input mapping order."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise AlgoliaConfigurationError("timeout must be a positive finite value")
-    if client is not None:
-        return _search_records(paths, client=client)
-    with httpx.Client(timeout=timeout) as managed_client:
+    if not paths:
+        return []
+    with httpx.Client(timeout=timeout, transport=transport) as managed_client:
         return _search_records(paths, client=managed_client)
 
 
@@ -172,6 +172,7 @@ def resolve_algolia_record(
     if normalized_path is None:
         return None
     expected_slug = normalized_path.rstrip("/").rsplit("/", maxsplit=1)[-1]
+    site_origin = urlsplit(SITE_BASE_URL)
     exact_hits: list[dict[str, Any]] = []
     for hit in hits:
         if hit.get("slug") != expected_slug:
@@ -180,7 +181,23 @@ def resolve_algolia_record(
         if not isinstance(permalink, str):
             continue
         try:
-            permalink_path = normalize_popular_path(urlsplit(permalink).path)
+            permalink_url = urlsplit(permalink)
+            parsed_permalink_port = permalink_url.port
+            parsed_site_port = site_origin.port
+            permalink_port = (
+                443 if parsed_permalink_port is None else parsed_permalink_port
+            )
+            site_port = 443 if parsed_site_port is None else parsed_site_port
+            if (
+                permalink_url.scheme.lower() != "https"
+                or permalink_url.username is not None
+                or permalink_url.password is not None
+                or permalink_url.hostname is None
+                or permalink_url.hostname.lower() != site_origin.hostname
+                or permalink_port != site_port
+            ):
+                continue
+            permalink_path = normalize_popular_path(permalink_url.path)
         except ValueError:
             continue
         if permalink_path == normalized_path:

@@ -18,6 +18,7 @@ def fetch_popular_article_results(
     *,
     feed_url: str | None = None,
     client: httpx.Client | None = None,
+    algolia_transport: httpx.BaseTransport | None = None,
     timeout: float = 10.0,
 ) -> list[PopularArticleResult]:
     """Return ranked resolution results while querying Algolia only for Atom misses."""
@@ -38,7 +39,9 @@ def fetch_popular_article_results(
     }
     missing = [item for item in popular_articles if item.path not in atom_by_path]
     algolia_records = search_algolia_records(
-        [item.path for item in missing], client=client, timeout=timeout
+        [item.path for item in missing],
+        transport=algolia_transport,
+        timeout=timeout,
     )
     algolia_by_path = {
         item.path: resolve_algolia_record(item.path, records)

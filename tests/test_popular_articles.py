@@ -59,7 +59,11 @@ def test_fetch_popular_article_results_is_atom_first_and_preserves_rank(
         PopularArticle(path="/Topic/missing-post/", rank=3),
     ]
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
-        results = fetch_popular_article_results(popular, client=client)
+        results = fetch_popular_article_results(
+            popular,
+            client=client,
+            algolia_transport=httpx.MockTransport(handler),
+        )
 
     assert [(item.path, item.rank) for item in results] == [
         ("/Topic/atom-post/", 1),
@@ -95,3 +99,56 @@ def test_fetch_popular_article_results_skips_algolia_when_all_paths_are_in_atom(
     assert len(results) == 1
     assert results[0].metadata_source == "atom"
     assert "POST" not in methods
+
+
+# spectra-scenario: fetch-popular-articles / Isolate Algolia from Atom client credentials and defaults
+def test_fetch_popular_article_results_isolates_algolia_client_defaults(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "runtime-key")
+    atom_requests: list[httpx.Request] = []
+    algolia_requests: list[httpx.Request] = []
+
+    def atom_handler(request: httpx.Request) -> httpx.Response:
+        atom_requests.append(request)
+        return httpx.Response(200, text=ATOM_XML)
+
+    def algolia_handler(request: httpx.Request) -> httpx.Response:
+        algolia_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "hits": [
+                            {
+                                "title": "Algolia title",
+                                "permalink": "https://forgetfulengineer.github.io/Topic/algolia-post/",
+                                "slug": "algolia-post",
+                                "cover": "/cover.webp",
+                                "date": 1774254117,
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+
+    with httpx.Client(
+        auth=("atom-user", "atom-password"),
+        headers={"X-Internal-Secret": "atom-secret"},
+        transport=httpx.MockTransport(atom_handler),
+    ) as client:
+        results = fetch_popular_article_results(
+            [PopularArticle(path="/Topic/algolia-post/", rank=1)],
+            client=client,
+            algolia_transport=httpx.MockTransport(algolia_handler),
+        )
+
+    assert atom_requests[0].headers["authorization"].startswith("Basic ")
+    assert atom_requests[0].headers["x-internal-secret"] == "atom-secret"
+    assert len(algolia_requests) == 1
+    assert "authorization" not in algolia_requests[0].headers
+    assert "x-internal-secret" not in algolia_requests[0].headers
+    assert algolia_requests[0].headers["x-algolia-api-key"] == "runtime-key"
+    assert results[0].metadata_source == "algolia"
