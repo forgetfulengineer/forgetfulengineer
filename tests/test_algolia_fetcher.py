@@ -130,7 +130,7 @@ def test_search_algolia_records_does_not_retry_auth_errors(
     assert calls == 1
 
 
-# spectra-scenario: fetch-popular-articles / Honor Retry-After on HTTP 429
+# spectra-scenario: fetch-popular-articles / Honor a finite Retry-After on HTTP 429
 def test_search_algolia_records_retries_429_using_retry_after(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -174,6 +174,28 @@ def test_search_algolia_records_stops_after_three_transient_failures(
 
 
 # spectra-scenario: fetch-popular-articles / Retry a transient failure a finite number of times
+def test_search_algolia_records_retries_server_errors_then_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    monkeypatch.setattr("github_profile.fetchers.algolia.time.sleep", lambda _: None)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return httpx.Response(503)
+        return httpx.Response(200, json=_response([{"hits": []}]))
+
+    assert search_algolia_records(
+        ["/Topic/post/"], transport=httpx.MockTransport(handler)
+    ) == [[]]
+
+    assert calls == 3
+
+
+# spectra-scenario: fetch-popular-articles / Retry a transient failure a finite number of times
 @pytest.mark.parametrize("error_type", [httpx.ConnectError, httpx.ReadTimeout])
 def test_search_algolia_records_retries_transport_failures(
     monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]
@@ -194,6 +216,91 @@ def test_search_algolia_records_retries_transport_failures(
     ) == [[]]
 
     assert calls == 2
+
+
+# spectra-scenario: fetch-popular-articles / Use exponential backoff for non-finite Retry-After values
+@pytest.mark.parametrize("retry_after", ["NaN", "Infinity", "-Infinity"])
+def test_search_algolia_records_uses_backoff_for_non_finite_retry_after(
+    monkeypatch: pytest.MonkeyPatch, retry_after: str
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    sleeps: list[float] = []
+    monkeypatch.setattr("github_profile.fetchers.algolia.time.sleep", sleeps.append)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": retry_after})
+        return httpx.Response(200, json=_response([{"hits": []}]))
+
+    assert search_algolia_records(
+        ["/Topic/post/"], transport=httpx.MockTransport(handler)
+    ) == [[]]
+
+    assert calls == 2
+    assert sleeps == [0.1]
+
+
+# spectra-scenario: fetch-popular-articles / Retry a remote protocol disconnect
+def test_search_algolia_records_retries_remote_protocol_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    monkeypatch.setattr("github_profile.fetchers.algolia.time.sleep", lambda _: None)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.RemoteProtocolError("remote disconnect", request=request)
+        return httpx.Response(200, json=_response([{"hits": []}]))
+
+    assert search_algolia_records(
+        ["/Topic/post/"], transport=httpx.MockTransport(handler)
+    ) == [[]]
+
+    assert calls == 2
+
+
+# spectra-scenario: fetch-popular-articles / Surface exhausted remote protocol disconnect retries
+def test_search_algolia_records_wraps_exhausted_remote_protocol_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    monkeypatch.setattr("github_profile.fetchers.algolia.time.sleep", lambda _: None)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.RemoteProtocolError("remote disconnect", request=request)
+
+    with pytest.raises(AlgoliaIntegrationError) as exc_info:
+        search_algolia_records(["/Topic/post/"], transport=httpx.MockTransport(handler))
+
+    assert calls == 3
+    assert isinstance(exc_info.value.__cause__, httpx.RemoteProtocolError)
+
+
+# spectra-scenario: fetch-popular-articles / Do not retry a client-side protocol error
+def test_search_algolia_records_does_not_retry_local_protocol_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "search-key")
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        raise httpx.LocalProtocolError("invalid client request", request=request)
+
+    with pytest.raises(httpx.LocalProtocolError, match="invalid client request"):
+        search_algolia_records(["/Topic/post/"], transport=httpx.MockTransport(handler))
+
+    assert calls == 1
 
 
 # spectra-scenario: fetch-popular-articles / Surface malformed batch response

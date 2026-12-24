@@ -77,7 +77,11 @@ def _search_batch(
                 json={"requests": operations},
                 timeout=timeout,
             )
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except (
+            httpx.TimeoutException,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ) as exc:
             if attempt + 1 == MAX_ATTEMPTS:
                 raise AlgoliaIntegrationError(
                     "Algolia request failed after bounded retries"
@@ -133,6 +137,8 @@ def _retry_after_seconds(value: str | None) -> float | None:
             delay = (retry_at - datetime.now(UTC)).total_seconds()
         except TypeError, ValueError, OverflowError:
             return None
+    if not math.isfinite(delay):
+        return None
     return max(delay, 0.0)
 
 
