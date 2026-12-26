@@ -956,3 +956,102 @@ def test_fetch_latest_articles_ignores_malformed_scheme_uri(
     assert articles[0].categories == ["AI"]
     assert articles[0].tags == []
     assert any("scheme" in record.message.lower() for record in caplog.records)
+
+
+# spectra-scenario: fetch-popular-articles / Match percent-encoded Unicode Atom URL against decoded Unicode Popular Path
+# spectra-scenario: fetch-popular-articles / Preserve casing and reserved character encoding during canonical matching
+# spectra-scenario: fetch-popular-articles / Preserve casing and reserved character encoding during canonical matching / Canonical matching and non-merging cases
+@pytest.mark.parametrize(
+    ("atom_path", "query_path", "should_match"),
+    [
+        ("/AI/%E4%B8%AD%E6%96%87/", "/AI/中文/", True),
+        ("/AI/Why%3FTest%231/", "/AI/Why%3FTest%231/", True),
+        ("/AI/Post-One/", "/ai/post-one/", False),
+    ],
+)
+def test_fetch_articles_by_paths_canonical_matching(
+    atom_path: str, query_path: str, should_match: bool
+) -> None:
+    """Verify canonical path matching for Unicode, reserved characters, and case sensitivity."""
+    xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Canonical Test Feed</title>
+  <entry>
+    <title>Target Post</title>
+    <link href="https://forgetfulengineer.github.io{atom_path}"/>
+    <published>2026-11-23T11:04:22Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_articles_by_paths([query_path], client=client)
+
+    if should_match:
+        assert len(articles) == 1
+        assert articles[0].title == "Target Post"
+    else:
+        assert articles == []
+
+
+# spectra-scenario: fetch-popular-articles / Select newest metadata when Atom Feed contains duplicate canonical paths
+def test_fetch_articles_by_paths_selects_newest_duplicate_metadata() -> None:
+    """Verify duplicate canonical paths select the entry with the latest published_at."""
+    from datetime import date
+
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Duplicate Feed</title>
+  <entry>
+    <title>Old Title</title>
+    <link href="https://forgetfulengineer.github.io/AI/%E4%B8%AD%E6%96%87/"/>
+    <published>2026-11-20T10:00:00Z</published>
+    <category term="OldCat" scheme="https://forgetfulengineer.github.io/categories/OldCat/"/>
+    <category term="old-tag" scheme="https://forgetfulengineer.github.io/tags/old-tag/"/>
+  </entry>
+  <entry>
+    <title>New Title</title>
+    <link href="https://forgetfulengineer.github.io/AI/中文/"/>
+    <published>2026-11-25T12:30:00Z</published>
+    <category term="NewCat" scheme="https://forgetfulengineer.github.io/categories/NewCat/"/>
+    <category term="new-tag" scheme="https://forgetfulengineer.github.io/tags/new-tag/"/>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_articles_by_paths(["/AI/中文/"], client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "New Title"
+    assert articles[0].published == date(2026, 11, 25)
+    assert articles[0].categories == ["NewCat"]
+    assert articles[0].tags == ["new-tag"]
+
+
+# spectra-scenario: fetch-popular-articles / Preserve first-appearing entry when duplicate entries share identical published_at
+def test_fetch_articles_by_paths_preserves_first_entry_on_identical_published_at() -> (
+    None
+):
+    """Verify duplicate canonical paths with identical published_at keep the first entry."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Tie Feed</title>
+  <entry>
+    <title>First Entry</title>
+    <link href="https://forgetfulengineer.github.io/AI/%E4%B8%AD%E6%96%87/"/>
+    <published>2026-11-25T12:30:00Z</published>
+  </entry>
+  <entry>
+    <title>Second Entry</title>
+    <link href="https://forgetfulengineer.github.io/AI/中文/"/>
+    <published>2026-11-25T12:30:00Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_articles_by_paths(["/AI/中文/"], client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "First Entry"

@@ -10,6 +10,7 @@ from github_profile.fetchers.algolia import (
     search_algolia_records,
 )
 from github_profile.fetchers.atom import fetch_articles_by_paths
+from github_profile.fetchers.popular import normalize_popular_path
 from github_profile.models.popular_article import PopularArticle
 from github_profile.models.popular_article_result import PopularArticleResult
 
@@ -36,7 +37,10 @@ def fetch_popular_article_results(
             paths, feed_url=feed_url, client=client, timeout=timeout
         )
     atom_by_path = {
-        urlsplit(str(article.url)).path: article for article in atom_articles
+        canonical_path: article
+        for article in atom_articles
+        if (canonical_path := normalize_popular_path(urlsplit(str(article.url)).path))
+        is not None
     }
     missing = [item for item in popular_articles if item.path not in atom_by_path]
     algolia_records = search_algolia_records(

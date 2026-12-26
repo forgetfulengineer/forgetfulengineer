@@ -2,12 +2,13 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import feedparser
 import httpx
 from pydantic import HttpUrl, ValidationError
 
+from github_profile.fetchers.popular import normalize_popular_path
 from github_profile.models.article import Article
 
 DEFAULT_ATOM_FEED_URL = "https://forgetfulengineer.github.io/atom.xml"
@@ -264,8 +265,14 @@ def _fetch_articles_by_paths(
     entries: dict[str, _ParsedEntry] = {}
     for raw_entry in parsed.entries:
         entry = _parse_entry(raw_entry)
-        if entry is not None and urlparse(str(entry.url)).path in paths:
-            entries.setdefault(urlparse(str(entry.url)).path, entry)
+        if entry is None:
+            continue
+        canonical_path = normalize_popular_path(urlsplit(str(entry.url)).path)
+        if canonical_path is None or canonical_path not in paths:
+            continue
+        existing = entries.get(canonical_path)
+        if existing is None or entry.published_at > existing.published_at:
+            entries[canonical_path] = entry
 
     is_non_xml_content_type = isinstance(
         parsed.get("bozo_exception"), feedparser.NonXMLContentType
@@ -287,8 +294,7 @@ def _fetch_articles_by_paths(
             categories=entry.categories,
             tags=entry.tags,
         )
-        for path, entry in entries.items()
-        if path in paths
+        for entry in entries.values()
     ]
 
 
@@ -302,10 +308,17 @@ def fetch_articles_by_paths(
     """Fetch full Atom Feed and return Articles for requested exact URL paths."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be a positive finite value")
+    normalized_paths = {
+        canonical_path
+        for raw_path in paths
+        if (canonical_path := normalize_popular_path(raw_path)) is not None
+    }
     if client is not None:
-        return _fetch_articles_by_paths(feed_url, set(paths), client=client)
+        return _fetch_articles_by_paths(feed_url, normalized_paths, client=client)
     with httpx.Client(timeout=timeout) as managed_client:
-        return _fetch_articles_by_paths(feed_url, set(paths), client=managed_client)
+        return _fetch_articles_by_paths(
+            feed_url, normalized_paths, client=managed_client
+        )
 
 
 def fetch_latest_articles(

@@ -216,3 +216,58 @@ def test_fetch_popular_article_results_isolates_algolia_client_defaults(
     assert "x-internal-secret" not in algolia_requests[0].headers
     assert algolia_requests[0].headers["x-algolia-api-key"] == "runtime-key"
     assert results[0].metadata_source == "algolia"
+
+
+# spectra-scenario: fetch-popular-articles / Match percent-encoded Unicode Atom URL against decoded Unicode Popular Path
+# spectra-scenario: fetch-popular-articles / Preserve casing and reserved character encoding during canonical matching
+def test_fetch_popular_article_results_matches_percent_encoded_unicode_and_reserved_chars() -> (
+    None
+):
+    """Verify decoded Unicode, case sensitivity, and %3F/%23 paths match Atom without Algolia."""
+    unicode_feed_xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Feed</title>
+  <entry>
+    <title>中文文章標題</title>
+    <link href="https://forgetfulengineer.github.io/2025/01/01/%E4%B8%AD%E6%96%87%E6%96%87%E7%AB%A0/"/>
+    <published>2026-11-23T11:04:22Z</published>
+  </entry>
+  <entry>
+    <title>Reserved Chars Title</title>
+    <link href="https://forgetfulengineer.github.io/AI/Why%3FTest%231/"/>
+    <published>2026-11-24T11:04:22Z</published>
+  </entry>
+</feed>
+"""
+    algolia_called = False
+
+    def atom_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/atom.xml":
+            return httpx.Response(200, text=unicode_feed_xml)
+        return httpx.Response(200)
+
+    def algolia_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal algolia_called
+        algolia_called = True
+        return httpx.Response(200, json={"results": []})
+
+    popular = [
+        PopularArticle(path="/2025/01/01/中文文章/", rank=1),
+        PopularArticle(path="/AI/Why%3FTest%231/", rank=2),
+    ]
+    with httpx.Client(transport=httpx.MockTransport(atom_handler)) as client:
+        results = fetch_popular_article_results(
+            popular,
+            client=client,
+            algolia_transport=httpx.MockTransport(algolia_handler),
+        )
+
+    assert algolia_called is False
+    assert [(item.path, item.rank, item.metadata_source) for item in results] == [
+        ("/2025/01/01/中文文章/", 1, "atom"),
+        ("/AI/Why%3FTest%231/", 2, "atom"),
+    ]
+    assert [item.article.title if item.article else None for item in results] == [
+        "中文文章標題",
+        "Reserved Chars Title",
+    ]
