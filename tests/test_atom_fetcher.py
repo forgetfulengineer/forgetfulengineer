@@ -1055,3 +1055,233 @@ def test_fetch_articles_by_paths_preserves_first_entry_on_identical_published_at
 
     assert len(articles) == 1
     assert articles[0].title == "First Entry"
+
+
+PARTIAL_BOZO_ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Truncated Feed</title>
+  <entry>
+    <title>Valid Entry Before Truncation</title>
+    <link href="https://forgetfulengineer.github.io/Topic/Valid-Post/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+  </entry>
+"""
+
+
+# spectra-scenario: fetch-latest-articles / Bozo or versionless feed with partial entries is rejected
+def test_fetch_latest_articles_bozo_with_partial_entries_raises() -> None:
+    """Verify bozo feed with valid partial entries raises FeedParseError."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=PARTIAL_BOZO_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_latest_articles(client=client)
+
+
+# spectra-scenario: fetch-latest-articles / Bozo or versionless feed with partial entries is rejected
+def test_fetch_latest_articles_versionless_feed_with_entries_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify versionless parsed feed with entries raises FeedParseError."""
+    import feedparser
+
+    fake_parsed = feedparser.FeedParserDict(
+        bozo=False,
+        version="",
+        entries=[
+            feedparser.FeedParserDict(
+                title="Entry Without Feed Version",
+                link="https://forgetfulengineer.github.io/Topic/Valid-Post/",
+                published="2026-11-23T11:04:22.000Z",
+            )
+        ],
+    )
+    monkeypatch.setattr(feedparser, "parse", lambda *args, **kwargs: fake_parsed)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=MINIMAL_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_latest_articles(client=client)
+
+
+# spectra-scenario: fetch-latest-articles / NonXMLContentType feed with valid version continues parsing
+def test_fetch_latest_articles_non_xml_content_type_with_version_succeeds() -> None:
+    """Verify NonXMLContentType feed with valid version continues parsing."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            text=MINIMAL_ATOM_XML,
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+        )
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert [article.title for article in articles] == ["Test Post"]
+
+
+# spectra-scenario: fetch-popular-articles / Reject partially parsed Atom Feed instead of treating missing paths as Atom misses
+def test_fetch_articles_by_paths_bozo_with_partial_entries_raises() -> None:
+    """Verify bozo feed with partial entries raises FeedParseError in popular lookup."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=PARTIAL_BOZO_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_articles_by_paths(
+                ["/Topic/Valid-Post/", "/Topic/Missing-Post/"],
+                client=client,
+            )
+
+
+# spectra-scenario: fetch-popular-articles / Reject partially parsed Atom Feed instead of treating missing paths as Atom misses
+def test_fetch_articles_by_paths_versionless_feed_with_entries_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify versionless parsed feed with entries raises FeedParseError in popular lookup."""
+    import feedparser
+
+    fake_parsed = feedparser.FeedParserDict(
+        bozo=False,
+        version="",
+        entries=[
+            feedparser.FeedParserDict(
+                title="Entry Without Feed Version",
+                link="https://forgetfulengineer.github.io/Topic/Valid-Post/",
+                published="2026-11-23T11:04:22.000Z",
+            )
+        ],
+    )
+    monkeypatch.setattr(feedparser, "parse", lambda *args, **kwargs: fake_parsed)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=MINIMAL_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_articles_by_paths(["/Topic/Valid-Post/"], client=client)
+
+
+# spectra-scenario: fetch-popular-articles / Allow NonXMLContentType Atom Feed with valid version during popular path resolution
+def test_fetch_articles_by_paths_non_xml_content_type_with_version_succeeds() -> None:
+    """Verify NonXMLContentType feed with valid version works in popular lookup."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            text=MINIMAL_ATOM_XML,
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+        )
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_articles_by_paths(["/test-post/"], client=client)
+
+    assert [article.title for article in articles] == ["Test Post"]
+
+
+# spectra-scenario: fetch-latest-articles / Feed parse error redacts URL secrets and malformed URLs
+@pytest.mark.parametrize(
+    ("feed_url", "expected_present", "unexpected_parts", "use_stub_client"),
+    [
+        (
+            "https://user:secret@example.com:8443/atom.xml?token=abc#frag",
+            "https://example.com:8443/atom.xml",
+            ("user", "secret", "token=abc", "frag"),
+            False,
+        ),
+        (
+            "https://user:secret@example.com:bad/atom.xml?token=abc",
+            "<redacted URL>",
+            ("user", "secret", "example.com:bad", "token=abc"),
+            True,
+        ),
+    ],
+)
+def test_fetch_latest_articles_parse_error_redacts_url_secrets(
+    feed_url: str,
+    expected_present: str,
+    unexpected_parts: tuple[str, ...],
+    use_stub_client: bool,
+) -> None:
+    """Verify FeedParseError in fetch_latest_articles redacts URL secrets and malformed URLs."""
+    if use_stub_client:
+
+        class _StubClient:
+            def get(self, url: str, *, follow_redirects: bool = True) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    text="not xml at all <<<",
+                    request=httpx.Request("GET", "https://example.com/atom.xml"),
+                )
+
+        with pytest.raises(FeedParseError) as exc_info:
+            fetch_latest_articles(feed_url=feed_url, client=_StubClient())  # type: ignore[arg-type]
+    else:
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, text="not xml at all <<<")
+        )
+        with _mock_client(transport) as client:
+            with pytest.raises(FeedParseError) as exc_info:
+                fetch_latest_articles(feed_url=feed_url, client=client)
+
+    message = str(exc_info.value)
+    assert expected_present in message
+    for secret in unexpected_parts:
+        assert secret not in message
+
+
+# spectra-scenario: fetch-popular-articles / Redact feed URL secrets and malformed URLs on parse failure during popular path resolution
+@pytest.mark.parametrize(
+    ("feed_url", "expected_present", "unexpected_parts", "use_stub_client"),
+    [
+        (
+            "https://user:secret@example.com:8443/atom.xml?token=abc#frag",
+            "https://example.com:8443/atom.xml",
+            ("user", "secret", "token=abc", "frag"),
+            False,
+        ),
+        (
+            "https://user:secret@example.com:bad/atom.xml?token=abc",
+            "<redacted URL>",
+            ("user", "secret", "example.com:bad", "token=abc"),
+            True,
+        ),
+    ],
+)
+def test_fetch_articles_by_paths_parse_error_redacts_url_secrets(
+    feed_url: str,
+    expected_present: str,
+    unexpected_parts: tuple[str, ...],
+    use_stub_client: bool,
+) -> None:
+    """Verify FeedParseError in fetch_articles_by_paths redacts URL secrets and malformed URLs."""
+    if use_stub_client:
+
+        class _StubClient:
+            def get(self, url: str, *, follow_redirects: bool = True) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    text="not xml at all <<<",
+                    request=httpx.Request("GET", "https://example.com/atom.xml"),
+                )
+
+        with pytest.raises(FeedParseError) as exc_info:
+            fetch_articles_by_paths(
+                ["/test-post/"],
+                feed_url=feed_url,
+                client=_StubClient(),  # type: ignore[arg-type]
+            )
+    else:
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, text="not xml at all <<<")
+        )
+        with _mock_client(transport) as client:
+            with pytest.raises(FeedParseError) as exc_info:
+                fetch_articles_by_paths(
+                    ["/test-post/"], feed_url=feed_url, client=client
+                )
+
+    message = str(exc_info.value)
+    assert expected_present in message
+    for secret in unexpected_parts:
+        assert secret not in message

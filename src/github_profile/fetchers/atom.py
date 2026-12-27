@@ -8,7 +8,10 @@ import feedparser
 import httpx
 from pydantic import HttpUrl, ValidationError
 
-from github_profile.fetchers.popular import normalize_popular_path
+from github_profile.fetchers.popular import (
+    _sanitize_url_for_error,
+    normalize_popular_path,
+)
 from github_profile.models.article import Article
 
 DEFAULT_ATOM_FEED_URL = "https://forgetfulengineer.github.io/atom.xml"
@@ -189,13 +192,12 @@ def _build_feed_response_headers(response: httpx.Response) -> dict[str, str]:
     return headers
 
 
-def _fetch_and_build_articles(
+def _fetch_parsed_feed(
     feed_url: str,
     *,
     client: httpx.Client,
-    limit: int,
-) -> list[Article]:
-    """Fetch Atom XML, sort/deduplicate entries, and resolve covers for top entries."""
+) -> feedparser.FeedParserDict:
+    """Fetch and parse a feed, rejecting incomplete or malformed payloads."""
     response = client.get(feed_url, follow_redirects=True)
     response.raise_for_status()
     parsed = feedparser.parse(
@@ -203,22 +205,35 @@ def _fetch_and_build_articles(
         response_headers=_build_feed_response_headers(response),
     )
 
-    entries: list[_ParsedEntry] = []
-    for raw_entry in parsed.entries:
-        parsed_entry = _parse_entry(raw_entry)
-        if parsed_entry is not None:
-            entries.append(parsed_entry)
-
     is_non_xml_content_type = isinstance(
         parsed.get("bozo_exception"), feedparser.NonXMLContentType
     )
     has_parse_error = (parsed.bozo and not is_non_xml_content_type) or not parsed.get(
         "version"
     )
-    if has_parse_error and not entries:
+    if has_parse_error:
+        safe_url = _sanitize_url_for_error(feed_url)
         raise FeedParseError(
-            f"Failed to parse Atom feed from {feed_url}: {parsed.get('bozo_exception')}"
+            f"Failed to parse Atom feed from {safe_url}: {parsed.get('bozo_exception')}"
         )
+
+    return parsed
+
+
+def _fetch_and_build_articles(
+    feed_url: str,
+    *,
+    client: httpx.Client,
+    limit: int,
+) -> list[Article]:
+    """Fetch Atom XML, sort/deduplicate entries, and resolve covers for top entries."""
+    parsed = _fetch_parsed_feed(feed_url, client=client)
+
+    entries: list[_ParsedEntry] = []
+    for raw_entry in parsed.entries:
+        parsed_entry = _parse_entry(raw_entry)
+        if parsed_entry is not None:
+            entries.append(parsed_entry)
 
     entries.sort(key=lambda item: item.published_at, reverse=True)
 
@@ -256,12 +271,7 @@ def _fetch_articles_by_paths(
     if not paths:
         return []
 
-    response = client.get(feed_url, follow_redirects=True)
-    response.raise_for_status()
-    parsed = feedparser.parse(
-        response.content,
-        response_headers=_build_feed_response_headers(response),
-    )
+    parsed = _fetch_parsed_feed(feed_url, client=client)
     entries: dict[str, _ParsedEntry] = {}
     for raw_entry in parsed.entries:
         entry = _parse_entry(raw_entry)
@@ -273,17 +283,6 @@ def _fetch_articles_by_paths(
         existing = entries.get(canonical_path)
         if existing is None or entry.published_at > existing.published_at:
             entries[canonical_path] = entry
-
-    is_non_xml_content_type = isinstance(
-        parsed.get("bozo_exception"), feedparser.NonXMLContentType
-    )
-    has_parse_error = (parsed.bozo and not is_non_xml_content_type) or not parsed.get(
-        "version"
-    )
-    if has_parse_error and not parsed.entries:
-        raise FeedParseError(
-            f"Failed to parse Atom feed from {feed_url}: {parsed.get('bozo_exception')}"
-        )
 
     return [
         Article(
