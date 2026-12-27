@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from github_profile.models.article import Article
 from github_profile.models.popular_article import PopularArticle
@@ -13,6 +13,16 @@ class PopularArticleResult(BaseModel):
     rank: int = Field(ge=1)
     article: Article | None
     metadata_source: Literal["atom", "algolia", "fallback"]
+
+    @model_validator(mode="after")
+    def _validate_metadata_source_consistency(self) -> PopularArticleResult:
+        if self.metadata_source == "fallback" and self.article is not None:
+            raise ValueError("fallback metadata_source requires article to be None")
+        if self.metadata_source in {"atom", "algolia"} and self.article is None:
+            raise ValueError(
+                f"{self.metadata_source} metadata_source requires a non-None article"
+            )
+        return self
 
     @classmethod
     def from_popular_article(
