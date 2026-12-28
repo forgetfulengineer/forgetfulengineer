@@ -25,6 +25,20 @@ def _mock_client(handler: httpx.MockTransport) -> httpx.Client:
     return httpx.Client(transport=handler)
 
 
+# spectra-scenario: fetch-popular-articles / Match double-encoded paths in Atom
+def test_fetch_articles_by_paths_matches_double_encoded_path() -> None:
+    xml = MINIMAL_ATOM_XML.replace("/test-post/", "/Topic/100%2520done/")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=xml if request.url.path == "/atom.xml" else "")
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_articles_by_paths(["/Topic/100%2520done/"], client=client)
+
+    assert [article.title for article in articles] == ["Test Post"]
+    assert str(articles[0].url).endswith("/Topic/100%2520done/")
+
+
 # spectra-scenario: fetch-popular-articles / Reuse metadata from anywhere in the complete Atom Feed
 def test_fetch_articles_by_paths_scans_full_feed_and_checks_only_matching_cover() -> (
     None

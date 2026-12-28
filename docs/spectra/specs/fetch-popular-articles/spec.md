@@ -132,7 +132,7 @@ tests:
 
 ---
 ### Requirement: Normalize and deduplicate article paths
-The fetcher SHALL normalize each `data.month` item's `path` into a canonical `/<segments>/` format while preserving original character casing and path hierarchy. Normalization SHALL strip surrounding whitespace from the whole input, strip `?query` and `#fragment` components without stripping semicolon parameters (`;`) from path segments, decode percent-encoded characters via `unquote`, collapse repeated internal slashes, re-encode literal `?` and `#` characters within path segments as `%3F` and `%23`, and ensure a single leading `/` and trailing `/`. The fetcher SHALL reject non-string values, empty or root-only paths (`"/"`), full URLs and protocol-relative URLs (any input that has a URL scheme, any non-empty netloc, or a `//` prefix either before or after percent-decoding and whitespace stripping), path traversal segments (`"."` or `".."`), and decoded path segments containing any whitespace character. It SHALL log a warning and skip rejected entries. Whitespace in the query or fragment SHALL NOT cause rejection because those components are removed before path-segment validation. Duplicate entries that resolve to the same normalized `path` SHALL be deduplicated by keeping only the first occurrence.
+The fetcher SHALL normalize each `data.month` item's `path` into a canonical `/<segments>/` format while preserving original character casing and path hierarchy. Normalization SHALL strip surrounding whitespace from the whole input, strip `?query` and `#fragment` components without stripping semicolon parameters (`;`) from path segments, decode percent-encoded characters via `unquote`, collapse repeated internal slashes, re-encode literal `%`, `?` and `#` characters within path segments as `%25`, `%3F` and `%23`, respectively, and ensure a single leading `/` and trailing `/`. The fetcher SHALL reject non-string values, empty or root-only paths (`"/"`), full URLs and protocol-relative URLs (any input that has a URL scheme, any non-empty netloc, or a `//` prefix either before or after percent-decoding and whitespace stripping), path traversal segments (`"."` or `".."`), and decoded path segments containing any whitespace character. It SHALL log a warning and skip rejected entries. Whitespace in the query or fragment SHALL NOT cause rejection because those components are removed before path-segment validation. Duplicate entries that resolve to the same normalized `path` SHALL be deduplicated by keeping only the first occurrence.
 
 #### Scenario: Normalize path format variations while preserving case
 - **GIVEN** `data.month` entries with varying leading/trailing slashes, repeated internal slashes, percent-encoding, semicolon parameters, or trailing `?query` / `#fragment`
@@ -178,13 +178,33 @@ The fetcher SHALL normalize each `data.month` item's `path` into a canonical `/<
 - **WHEN** `fetch_popular_articles` processes the list
 - **THEN** it logs a warning and skips the invalid path, returns the other valid unique articles in API order, and assigns contiguous ranks starting at `1`
 
+#### Scenario: Repeated normalization preserves encoded percent signs
+- **GIVEN** a path `/Topic/100%2520done/`
+- **WHEN** the path is normalized twice
+- **THEN** both results are `/Topic/100%2520done/`
+- **AND** every valid normalized path is unchanged by subsequent normalization
+
+#### Scenario: Preserve reserved characters and Unicode across normalization
+- **GIVEN** paths containing `%25`, `%3F`, `%23` or percent-encoded Unicode
+- **WHEN** each path is normalized twice
+- **THEN** both results are identical, retaining encoded reserved characters and decoded Unicode
+
+#### Scenario: Reject a decoded space
+- **GIVEN** a path `/Topic/100%20done/`
+- **WHEN** the path is normalized
+- **THEN** normalization returns None
+
 
 <!-- @trace
-source: reject-whitespace-popular-paths
-updated: 2026-12-17
+source: fix-popular-path-normalization
+updated: 2026-12-28
 code:
   - src/github_profile/fetchers/popular.py
+  - src/github_profile/fetchers/popular_articles.py
 tests:
+  - tests/test_algolia_fetcher.py
+  - tests/test_atom_fetcher.py
+  - tests/test_popular_articles.py
   - tests/test_popular_fetcher.py
 -->
 
@@ -626,13 +646,43 @@ The Atom fetcher (`fetch_articles_by_paths`) and the popular article coordinator
 - **WHEN** `fetch_articles_by_paths` builds the article list
 - **THEN** it retains the entry that appeared first in Feed order
 
+#### Scenario: Use canonical keys without changing result identity
+- **GIVEN** a PopularArticle with path `/AI/%70ost/` and rank 1
+- **AND** the Atom Feed contains an article at `/AI/post/`
+- **WHEN** the coordinator resolves the article
+- **THEN** the result has metadata_source `atom` without an Algolia query for that article
+- **AND** the result retains path `/AI/%70ost/` and rank 1
+
+#### Scenario: Resolve equivalent inputs independently
+- **GIVEN** multiple input articles with distinct paths that normalize to the same key
+- **WHEN** the coordinator resolves the list
+- **THEN** each result retains its original path and rank in input order
+
+#### Scenario: Match double-encoded paths in Atom
+- **GIVEN** a Popular Path and an Atom entry URL with path `/Topic/100%2520done/`
+- **WHEN** the coordinator resolves the article
+- **THEN** the result uses the Atom metadata without querying Algolia for that article
+
+#### Scenario: Resolve an Atom miss with a canonical Algolia key
+- **GIVEN** a valid input path `/AI/%70ost/` with no matching Atom entry
+- **AND** Algolia returns a unique exact hit for the canonical path and slug
+- **WHEN** the coordinator resolves the article
+- **THEN** the result uses Algolia metadata and retains the original input path and rank
+
+#### Scenario: Skip lookup for an invalid path
+- **GIVEN** an input path that cannot be normalized
+- **WHEN** the coordinator resolves the list
+- **THEN** it does not query Algolia for that path and returns a fallback result for that input
+
 <!-- @trace
-source: normalize-atom-popular-paths
-updated: 2026-12-26
+source: fix-popular-path-normalization
+updated: 2026-12-28
 code:
-  - src/github_profile/fetchers/atom.py
+  - src/github_profile/fetchers/popular.py
   - src/github_profile/fetchers/popular_articles.py
 tests:
+  - tests/test_algolia_fetcher.py
   - tests/test_atom_fetcher.py
   - tests/test_popular_articles.py
+  - tests/test_popular_fetcher.py
 -->

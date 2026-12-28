@@ -18,6 +18,34 @@ def _response(results: list[dict[str, object]]) -> dict[str, object]:
     return {"results": results}
 
 
+# spectra-scenario: fetch-popular-articles / Resolve an Atom miss with a canonical Algolia key
+@pytest.mark.parametrize(
+    ("path", "canonical", "slug"),
+    [
+        ("/AI/%70ost/", "/AI/post/", "post"),
+        ("/Topic/100%2520done/", "/Topic/100%2520done/", "100%2520done"),
+    ],
+)
+def test_algolia_uses_canonical_paths(
+    monkeypatch: pytest.MonkeyPatch, path: str, canonical: str, slug: str
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "test-key")
+    hit = {
+        "title": "Post",
+        "permalink": f"https://forgetfulengineer.github.io{canonical}",
+        "slug": slug,
+        "cover": "/cover.webp",
+        "date": 1774254117,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["requests"][0]["query"] == slug
+        return httpx.Response(200, json=_response([{"hits": [hit]}]))
+
+    records = search_algolia_records([path], transport=httpx.MockTransport(handler))
+    assert resolve_algolia_record(path, records[0]) is not None
+
+
 # spectra-scenario: fetch-popular-articles / Send the specified slug-only Algolia operation
 # spectra-scenario: fetch-popular-articles / Use the API key supplied by the runtime environment
 def test_search_algolia_records_uses_slug_scoped_multi_queries(

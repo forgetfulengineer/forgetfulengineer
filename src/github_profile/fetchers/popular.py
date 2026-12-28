@@ -75,7 +75,8 @@ def normalize_popular_path(raw_path: object) -> str | None:
         return None
 
     safe_segments = [
-        segment.replace("?", "%3F").replace("#", "%23") for segment in segments
+        segment.replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+        for segment in segments
     ]
     return f"/{'/'.join(safe_segments)}/"
 

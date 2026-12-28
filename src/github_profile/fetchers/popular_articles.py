@@ -30,6 +30,7 @@ def fetch_popular_article_results(
         return []
 
     paths = [item.path for item in popular_articles]
+    canonical_paths = [normalize_popular_path(path) for path in paths]
     if feed_url is None:
         atom_articles = fetch_articles_by_paths(paths, client=client, timeout=timeout)
     else:
@@ -42,24 +43,28 @@ def fetch_popular_article_results(
         if (canonical_path := normalize_popular_path(urlsplit(str(article.url)).path))
         is not None
     }
-    missing = [item for item in popular_articles if item.path not in atom_by_path]
+    missing = [
+        path
+        for path in canonical_paths
+        if path is not None and path not in atom_by_path
+    ]
     algolia_records = search_algolia_records(
-        [item.path for item in missing],
+        missing,
         transport=algolia_transport,
         timeout=timeout,
     )
     algolia_by_path = {
-        item.path: resolve_algolia_record(item.path, records)
-        for item, records in zip(missing, algolia_records, strict=True)
+        path: resolve_algolia_record(path, records)
+        for path, records in zip(missing, algolia_records, strict=True)
     }
 
     results: list[PopularArticleResult] = []
-    for item in popular_articles:
-        article = atom_by_path.get(item.path)
+    for item, path in zip(popular_articles, canonical_paths, strict=True):
+        article = atom_by_path.get(path) if path is not None else None
         if article is not None:
             source = "atom"
         else:
-            article = algolia_by_path.get(item.path)
+            article = algolia_by_path.get(path) if path is not None else None
             source = "algolia" if article is not None else "fallback"
         results.append(
             PopularArticleResult.from_popular_article(

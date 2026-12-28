@@ -20,6 +20,86 @@ ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
 """
 
 
+# spectra-scenario: fetch-popular-articles / Use canonical keys without changing result identity
+# spectra-scenario: fetch-popular-articles / Resolve equivalent inputs independently
+# spectra-scenario: fetch-popular-articles / Skip lookup for an invalid path
+def test_coordinator_preserves_inputs_and_uses_canonical_atom_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "test-key")
+    algolia_requests: list[httpx.Request] = []
+
+    def atom_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, text=ATOM_XML if request.url.path == "/atom.xml" else ""
+        )
+
+    def algolia_handler(request: httpx.Request) -> httpx.Response:
+        algolia_requests.append(request)
+        return httpx.Response(200, json={"results": []})
+
+    popular = [
+        PopularArticle(path="/Topic/%61tom-post/", rank=2),
+        PopularArticle(path="/Topic/atom-post/", rank=1),
+        PopularArticle(path="/Topic/%20/", rank=3),
+    ]
+    with httpx.Client(transport=httpx.MockTransport(atom_handler)) as client:
+        results = fetch_popular_article_results(
+            popular,
+            client=client,
+            algolia_transport=httpx.MockTransport(algolia_handler),
+        )
+
+    assert [(r.path, r.rank, r.metadata_source) for r in results] == [
+        ("/Topic/%61tom-post/", 2, "atom"),
+        ("/Topic/atom-post/", 1, "atom"),
+        ("/Topic/%20/", 3, "fallback"),
+    ]
+    assert algolia_requests == []
+
+
+# spectra-scenario: fetch-popular-articles / Resolve an Atom miss with a canonical Algolia key
+def test_coordinator_resolves_algolia_with_canonical_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ALGOLIA_SEARCH_API_KEY", "test-key")
+
+    def atom_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=ATOM_XML)
+
+    def algolia_handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["requests"][0]["query"] == "algolia-post"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "hits": [
+                            {
+                                "title": "Algolia title",
+                                "permalink": "https://forgetfulengineer.github.io/Topic/algolia-post/",
+                                "slug": "algolia-post",
+                                "cover": "/cover.webp",
+                                "date": 1774254117,
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(atom_handler)) as client:
+        results = fetch_popular_article_results(
+            [PopularArticle(path="/Topic/%61lgolia-post/", rank=1)],
+            client=client,
+            algolia_transport=httpx.MockTransport(algolia_handler),
+        )
+
+    assert [(r.path, r.rank, r.metadata_source) for r in results] == [
+        ("/Topic/%61lgolia-post/", 1, "algolia")
+    ]
+
+
 # spectra-scenario: fetch-popular-articles / Reject non-finite or non-positive timeout before Atom request
 @pytest.mark.parametrize(
     "timeout",

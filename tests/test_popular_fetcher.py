@@ -601,6 +601,29 @@ def test_normalize_popular_path_cases(raw_path: str, expected: str | None) -> No
     assert normalize_popular_path(raw_path) == expected
 
 
+# spectra-scenario: fetch-popular-articles / Repeated normalization preserves encoded percent signs
+# spectra-scenario: fetch-popular-articles / Preserve reserved characters and Unicode across normalization
+# spectra-scenario: fetch-popular-articles / Reject a decoded space
+@pytest.mark.parametrize(
+    ("raw_path", "expected"),
+    [
+        ("/AI/%70ost/", "/AI/post/"),
+        ("/Topic/100%2520done/", "/Topic/100%2520done/"),
+        ("/AI/%25/", "/AI/%25/"),
+        ("/AI/%3F%23/", "/AI/%3F%23/"),
+        ("/AI/%E4%B8%AD%E6%96%87/", "/AI/中文/"),
+        ("/Topic/100%20done/", None),
+    ],
+)
+def test_normalize_popular_path_is_idempotent(
+    raw_path: str, expected: str | None
+) -> None:
+    normalized = normalize_popular_path(raw_path)
+    assert normalized == expected
+    if normalized is not None:
+        assert normalize_popular_path(normalized) == normalized
+
+
 def test_fetch_popular_articles_skips_non_dict_or_missing_path_with_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
