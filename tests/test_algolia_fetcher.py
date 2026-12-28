@@ -321,6 +321,49 @@ def test_search_algolia_records_rejects_invalid_response_schema(
         search_algolia_records(["/Topic/post/"], transport=httpx.MockTransport(handler))
 
 
+@pytest.fixture
+def algolia_metadata_hit() -> dict[str, object]:
+    return {
+        "title": "Cloud models",
+        "permalink": "https://forgetfulengineer.github.io/Other/Analyzing-Five/",
+        "slug": "Analyzing-Five",
+        "cover": "/cover.webp",
+        "date": 1774254117,
+    }
+
+
+# spectra-scenario: fetch-popular-articles / Preserve supplied string lists
+def test_resolve_algolia_record_preserves_category_and_tag_lists(
+    algolia_metadata_hit: dict[str, object],
+) -> None:
+    hit = {
+        **algolia_metadata_hit,
+        "categories": ["Engineering"],
+        "tags": ["Python", "API"],
+    }
+
+    article = resolve_algolia_record("/Other/Analyzing-Five/", [hit])
+
+    assert article is not None
+    assert article.categories == ["Engineering"]
+    assert article.tags == ["Python", "API"]
+
+
+# spectra-scenario: fetch-popular-articles / Reject invalid supplied category or tag values
+@pytest.mark.parametrize("field", ["categories", "tags"])
+@pytest.mark.parametrize("value", ["", 0, False, None, {}, ["valid", 123]])
+def test_resolve_algolia_record_rejects_invalid_category_or_tag(
+    algolia_metadata_hit: dict[str, object], field: str, value: object
+) -> None:
+    invalid_hit = {**algolia_metadata_hit, field: value}
+
+    assert resolve_algolia_record("/Other/Analyzing-Five/", [invalid_hit]) is None
+    assert (
+        resolve_algolia_record("/Other/Analyzing-Five/", [algolia_metadata_hit])
+        is not None
+    )
+
+
 # spectra-scenario: fetch-popular-articles / Accept one hit matching the expected HTTPS origin and path
 # spectra-scenario: fetch-popular-articles / Normalize title, arrays, cover, and Unix date
 def test_resolve_algolia_record_normalizes_record_into_article() -> None:

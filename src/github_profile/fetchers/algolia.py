@@ -237,8 +237,8 @@ def resolve_algolia_record(
             url=record["permalink"],
             cover=urljoin(SITE_BASE_URL, cover),
             published=published,
-            categories=record.get("categories") or [],
-            tags=record.get("tags") or [],
+            categories=record.get("categories", []),
+            tags=record.get("tags", []),
         )
     except KeyError, OverflowError, OSError, TypeError, ValueError, ValidationError:
         return None
