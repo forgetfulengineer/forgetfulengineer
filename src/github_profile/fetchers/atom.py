@@ -1,12 +1,17 @@
 import logging
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 import feedparser
 import httpx
 from pydantic import HttpUrl, ValidationError
 
+from github_profile.fetchers.popular import (
+    _sanitize_url_for_error,
+    normalize_popular_path,
+)
 from github_profile.models.article import Article
 
 DEFAULT_ATOM_FEED_URL = "https://forgetfulengineer.github.io/atom.xml"
@@ -187,13 +192,12 @@ def _build_feed_response_headers(response: httpx.Response) -> dict[str, str]:
     return headers
 
 
-def _fetch_and_build_articles(
+def _fetch_parsed_feed(
     feed_url: str,
     *,
     client: httpx.Client,
-    limit: int,
-) -> list[Article]:
-    """Fetch Atom XML, sort/deduplicate entries, and resolve covers for top entries."""
+) -> feedparser.FeedParserDict:
+    """Fetch and parse a feed, rejecting incomplete or malformed payloads."""
     response = client.get(feed_url, follow_redirects=True)
     response.raise_for_status()
     parsed = feedparser.parse(
@@ -201,22 +205,35 @@ def _fetch_and_build_articles(
         response_headers=_build_feed_response_headers(response),
     )
 
-    entries: list[_ParsedEntry] = []
-    for raw_entry in parsed.entries:
-        parsed_entry = _parse_entry(raw_entry)
-        if parsed_entry is not None:
-            entries.append(parsed_entry)
-
     is_non_xml_content_type = isinstance(
         parsed.get("bozo_exception"), feedparser.NonXMLContentType
     )
     has_parse_error = (parsed.bozo and not is_non_xml_content_type) or not parsed.get(
         "version"
     )
-    if has_parse_error and not entries:
+    if has_parse_error:
+        safe_url = _sanitize_url_for_error(feed_url)
         raise FeedParseError(
-            f"Failed to parse Atom feed from {feed_url}: {parsed.get('bozo_exception')}"
+            f"Failed to parse Atom feed from {safe_url}: {parsed.get('bozo_exception')}"
         )
+
+    return parsed
+
+
+def _fetch_and_build_articles(
+    feed_url: str,
+    *,
+    client: httpx.Client,
+    limit: int,
+) -> list[Article]:
+    """Fetch Atom XML, sort/deduplicate entries, and resolve covers for top entries."""
+    parsed = _fetch_parsed_feed(feed_url, client=client)
+
+    entries: list[_ParsedEntry] = []
+    for raw_entry in parsed.entries:
+        parsed_entry = _parse_entry(raw_entry)
+        if parsed_entry is not None:
+            entries.append(parsed_entry)
 
     entries.sort(key=lambda item: item.published_at, reverse=True)
 
@@ -244,6 +261,65 @@ def _fetch_and_build_articles(
     ]
 
 
+def _fetch_articles_by_paths(
+    feed_url: str,
+    paths: set[str],
+    *,
+    client: httpx.Client,
+) -> list[Article]:
+    """Build Articles for exact requested paths found anywhere in the feed."""
+    if not paths:
+        return []
+
+    parsed = _fetch_parsed_feed(feed_url, client=client)
+    entries: dict[str, _ParsedEntry] = {}
+    for raw_entry in parsed.entries:
+        entry = _parse_entry(raw_entry)
+        if entry is None:
+            continue
+        canonical_path = normalize_popular_path(urlsplit(str(entry.url)).path)
+        if canonical_path is None or canonical_path not in paths:
+            continue
+        existing = entries.get(canonical_path)
+        if existing is None or entry.published_at > existing.published_at:
+            entries[canonical_path] = entry
+
+    return [
+        Article(
+            title=entry.title,
+            url=entry.url,
+            cover=_resolve_cover_url(str(entry.url), client=client),
+            published=entry.published_at.date(),
+            categories=entry.categories,
+            tags=entry.tags,
+        )
+        for entry in entries.values()
+    ]
+
+
+def fetch_articles_by_paths(
+    paths: list[str],
+    feed_url: str = DEFAULT_ATOM_FEED_URL,
+    *,
+    client: httpx.Client | None = None,
+    timeout: float = 10.0,
+) -> list[Article]:
+    """Fetch full Atom Feed and return Articles for requested exact URL paths."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite value")
+    normalized_paths = {
+        canonical_path
+        for raw_path in paths
+        if (canonical_path := normalize_popular_path(raw_path)) is not None
+    }
+    if client is not None:
+        return _fetch_articles_by_paths(feed_url, normalized_paths, client=client)
+    with httpx.Client(timeout=timeout) as managed_client:
+        return _fetch_articles_by_paths(
+            feed_url, normalized_paths, client=managed_client
+        )
+
+
 def fetch_latest_articles(
     feed_url: str = DEFAULT_ATOM_FEED_URL,
     *,
@@ -254,8 +330,8 @@ def fetch_latest_articles(
     """Fetch, parse, normalize, validate, and return the latest articles."""
     if limit <= 0:
         raise ValueError("limit must be greater than 0")
-    if timeout <= 0:
-        raise ValueError("timeout must be greater than 0")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite value")
 
     if client is not None:
         return _fetch_and_build_articles(feed_url, client=client, limit=limit)

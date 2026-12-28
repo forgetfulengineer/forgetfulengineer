@@ -2,7 +2,11 @@
 import httpx
 import pytest
 
-from github_profile.fetchers.atom import FeedParseError, fetch_latest_articles
+from github_profile.fetchers.atom import (
+    FeedParseError,
+    fetch_articles_by_paths,
+    fetch_latest_articles,
+)
 from github_profile.models.article import Article
 
 MINIMAL_ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
@@ -19,6 +23,93 @@ MINIMAL_ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
 
 def _mock_client(handler: httpx.MockTransport) -> httpx.Client:
     return httpx.Client(transport=handler)
+
+
+# spectra-scenario: fetch-popular-articles / Match double-encoded paths in Atom
+def test_fetch_articles_by_paths_matches_double_encoded_path() -> None:
+    xml = MINIMAL_ATOM_XML.replace("/test-post/", "/Topic/100%2520done/")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=xml if request.url.path == "/atom.xml" else "")
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_articles_by_paths(["/Topic/100%2520done/"], client=client)
+
+    assert [article.title for article in articles] == ["Test Post"]
+    assert str(articles[0].url).endswith("/Topic/100%2520done/")
+
+
+# spectra-scenario: fetch-popular-articles / Reuse metadata from anywhere in the complete Atom Feed
+def test_fetch_articles_by_paths_scans_full_feed_and_checks_only_matching_cover() -> (
+    None
+):
+    entries = "".join(
+        f'<entry><title>Post {index}</title><link href="https://forgetfulengineer.github.io/Topic/Post-{index}/"/><published>2026-11-{23 - index:02}T11:00:00Z</published></entry>'
+        for index in range(6)
+    )
+    xml = (
+        f'<feed xmlns="http://www.w3.org/2005/Atom"><title>Feed</title>{entries}</feed>'
+    )
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        return (
+            httpx.Response(200, text=xml)
+            if request.url.path == "/atom.xml"
+            else httpx.Response(200)
+        )
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        articles = fetch_articles_by_paths(["/Topic/Post-5/"], client=client)
+
+    assert [article.title for article in articles] == ["Post 5"]
+    assert requests == [
+        "https://forgetfulengineer.github.io/atom.xml",
+        "https://forgetfulengineer.github.io/gallery/covers/Post-5.webp",
+    ]
+
+
+# spectra-scenario: fetch-popular-articles / Reject non-finite or non-positive timeout before Atom request
+@pytest.mark.parametrize(
+    "timeout",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -1.0],
+)
+def test_fetch_articles_by_paths_rejects_invalid_timeout_before_request(
+    timeout: float,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=MINIMAL_ATOM_XML)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="timeout must be a positive finite value"):
+            fetch_articles_by_paths(["/test-post/"], client=client, timeout=timeout)
+
+    assert requests == []
+
+
+# spectra-scenario: fetch-latest-articles / Reject invalid latest Atom timeout before request
+@pytest.mark.parametrize(
+    "timeout",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -1.0],
+)
+def test_fetch_latest_articles_rejects_invalid_timeout_before_request(
+    timeout: float,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, text=MINIMAL_ATOM_XML)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="timeout must be a positive finite value"):
+            fetch_latest_articles(client=client, timeout=timeout)
+
+    assert requests == []
 
 
 # spectra-scenario: fetch-latest-articles / Successful HTTP 200 fetch and parse
@@ -879,3 +970,332 @@ def test_fetch_latest_articles_ignores_malformed_scheme_uri(
     assert articles[0].categories == ["AI"]
     assert articles[0].tags == []
     assert any("scheme" in record.message.lower() for record in caplog.records)
+
+
+# spectra-scenario: fetch-popular-articles / Match percent-encoded Unicode Atom URL against decoded Unicode Popular Path
+# spectra-scenario: fetch-popular-articles / Preserve casing and reserved character encoding during canonical matching
+# spectra-scenario: fetch-popular-articles / Preserve casing and reserved character encoding during canonical matching / Canonical matching and non-merging cases
+@pytest.mark.parametrize(
+    ("atom_path", "query_path", "should_match"),
+    [
+        ("/AI/%E4%B8%AD%E6%96%87/", "/AI/中文/", True),
+        ("/AI/Why%3FTest%231/", "/AI/Why%3FTest%231/", True),
+        ("/AI/Post-One/", "/ai/post-one/", False),
+    ],
+)
+def test_fetch_articles_by_paths_canonical_matching(
+    atom_path: str, query_path: str, should_match: bool
+) -> None:
+    """Verify canonical path matching for Unicode, reserved characters, and case sensitivity."""
+    xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Canonical Test Feed</title>
+  <entry>
+    <title>Target Post</title>
+    <link href="https://forgetfulengineer.github.io{atom_path}"/>
+    <published>2026-11-23T11:04:22Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_articles_by_paths([query_path], client=client)
+
+    if should_match:
+        assert len(articles) == 1
+        assert articles[0].title == "Target Post"
+    else:
+        assert articles == []
+
+
+# spectra-scenario: fetch-popular-articles / Select newest metadata when Atom Feed contains duplicate canonical paths
+def test_fetch_articles_by_paths_selects_newest_duplicate_metadata() -> None:
+    """Verify duplicate canonical paths select the entry with the latest published_at."""
+    from datetime import date
+
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Duplicate Feed</title>
+  <entry>
+    <title>Old Title</title>
+    <link href="https://forgetfulengineer.github.io/AI/%E4%B8%AD%E6%96%87/"/>
+    <published>2026-11-20T10:00:00Z</published>
+    <category term="OldCat" scheme="https://forgetfulengineer.github.io/categories/OldCat/"/>
+    <category term="old-tag" scheme="https://forgetfulengineer.github.io/tags/old-tag/"/>
+  </entry>
+  <entry>
+    <title>New Title</title>
+    <link href="https://forgetfulengineer.github.io/AI/中文/"/>
+    <published>2026-11-25T12:30:00Z</published>
+    <category term="NewCat" scheme="https://forgetfulengineer.github.io/categories/NewCat/"/>
+    <category term="new-tag" scheme="https://forgetfulengineer.github.io/tags/new-tag/"/>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_articles_by_paths(["/AI/中文/"], client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "New Title"
+    assert articles[0].published == date(2026, 11, 25)
+    assert articles[0].categories == ["NewCat"]
+    assert articles[0].tags == ["new-tag"]
+
+
+# spectra-scenario: fetch-popular-articles / Preserve first-appearing entry when duplicate entries share identical published_at
+def test_fetch_articles_by_paths_preserves_first_entry_on_identical_published_at() -> (
+    None
+):
+    """Verify duplicate canonical paths with identical published_at keep the first entry."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Tie Feed</title>
+  <entry>
+    <title>First Entry</title>
+    <link href="https://forgetfulengineer.github.io/AI/%E4%B8%AD%E6%96%87/"/>
+    <published>2026-11-25T12:30:00Z</published>
+  </entry>
+  <entry>
+    <title>Second Entry</title>
+    <link href="https://forgetfulengineer.github.io/AI/中文/"/>
+    <published>2026-11-25T12:30:00Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with _mock_client(transport) as client:
+        articles = fetch_articles_by_paths(["/AI/中文/"], client=client)
+
+    assert len(articles) == 1
+    assert articles[0].title == "First Entry"
+
+
+PARTIAL_BOZO_ATOM_XML = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Truncated Feed</title>
+  <entry>
+    <title>Valid Entry Before Truncation</title>
+    <link href="https://forgetfulengineer.github.io/Topic/Valid-Post/"/>
+    <published>2026-11-23T11:04:22.000Z</published>
+  </entry>
+"""
+
+
+# spectra-scenario: fetch-latest-articles / Bozo or versionless feed with partial entries is rejected
+def test_fetch_latest_articles_bozo_with_partial_entries_raises() -> None:
+    """Verify bozo feed with valid partial entries raises FeedParseError."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=PARTIAL_BOZO_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_latest_articles(client=client)
+
+
+# spectra-scenario: fetch-latest-articles / Bozo or versionless feed with partial entries is rejected
+def test_fetch_latest_articles_versionless_feed_with_entries_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify versionless parsed feed with entries raises FeedParseError."""
+    import feedparser
+
+    fake_parsed = feedparser.FeedParserDict(
+        bozo=False,
+        version="",
+        entries=[
+            feedparser.FeedParserDict(
+                title="Entry Without Feed Version",
+                link="https://forgetfulengineer.github.io/Topic/Valid-Post/",
+                published="2026-11-23T11:04:22.000Z",
+            )
+        ],
+    )
+    monkeypatch.setattr(feedparser, "parse", lambda *args, **kwargs: fake_parsed)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=MINIMAL_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_latest_articles(client=client)
+
+
+# spectra-scenario: fetch-latest-articles / NonXMLContentType feed with valid version continues parsing
+def test_fetch_latest_articles_non_xml_content_type_with_version_succeeds() -> None:
+    """Verify NonXMLContentType feed with valid version continues parsing."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            text=MINIMAL_ATOM_XML,
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+        )
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_latest_articles(client=client)
+
+    assert [article.title for article in articles] == ["Test Post"]
+
+
+# spectra-scenario: fetch-popular-articles / Reject partially parsed Atom Feed instead of treating missing paths as Atom misses
+def test_fetch_articles_by_paths_bozo_with_partial_entries_raises() -> None:
+    """Verify bozo feed with partial entries raises FeedParseError in popular lookup."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=PARTIAL_BOZO_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_articles_by_paths(
+                ["/Topic/Valid-Post/", "/Topic/Missing-Post/"],
+                client=client,
+            )
+
+
+# spectra-scenario: fetch-popular-articles / Reject partially parsed Atom Feed instead of treating missing paths as Atom misses
+def test_fetch_articles_by_paths_versionless_feed_with_entries_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify versionless parsed feed with entries raises FeedParseError in popular lookup."""
+    import feedparser
+
+    fake_parsed = feedparser.FeedParserDict(
+        bozo=False,
+        version="",
+        entries=[
+            feedparser.FeedParserDict(
+                title="Entry Without Feed Version",
+                link="https://forgetfulengineer.github.io/Topic/Valid-Post/",
+                published="2026-11-23T11:04:22.000Z",
+            )
+        ],
+    )
+    monkeypatch.setattr(feedparser, "parse", lambda *args, **kwargs: fake_parsed)
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, text=MINIMAL_ATOM_XML)
+    )
+    with _mock_client(transport) as client:
+        with pytest.raises(FeedParseError):
+            fetch_articles_by_paths(["/Topic/Valid-Post/"], client=client)
+
+
+# spectra-scenario: fetch-popular-articles / Allow NonXMLContentType Atom Feed with valid version during popular path resolution
+def test_fetch_articles_by_paths_non_xml_content_type_with_version_succeeds() -> None:
+    """Verify NonXMLContentType feed with valid version works in popular lookup."""
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            text=MINIMAL_ATOM_XML,
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+        )
+    )
+    with _mock_client(transport) as client:
+        articles = fetch_articles_by_paths(["/test-post/"], client=client)
+
+    assert [article.title for article in articles] == ["Test Post"]
+
+
+# spectra-scenario: fetch-latest-articles / Feed parse error redacts URL secrets and malformed URLs
+@pytest.mark.parametrize(
+    ("feed_url", "expected_present", "unexpected_parts", "use_stub_client"),
+    [
+        (
+            "https://user:secret@example.com:8443/atom.xml?token=abc#frag",
+            "https://example.com:8443/atom.xml",
+            ("user", "secret", "token=abc", "frag"),
+            False,
+        ),
+        (
+            "https://user:secret@example.com:bad/atom.xml?token=abc",
+            "<redacted URL>",
+            ("user", "secret", "example.com:bad", "token=abc"),
+            True,
+        ),
+    ],
+)
+def test_fetch_latest_articles_parse_error_redacts_url_secrets(
+    feed_url: str,
+    expected_present: str,
+    unexpected_parts: tuple[str, ...],
+    use_stub_client: bool,
+) -> None:
+    """Verify FeedParseError in fetch_latest_articles redacts URL secrets and malformed URLs."""
+    if use_stub_client:
+
+        class _StubClient:
+            def get(self, url: str, *, follow_redirects: bool = True) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    text="not xml at all <<<",
+                    request=httpx.Request("GET", "https://example.com/atom.xml"),
+                )
+
+        with pytest.raises(FeedParseError) as exc_info:
+            fetch_latest_articles(feed_url=feed_url, client=_StubClient())  # type: ignore[arg-type]
+    else:
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, text="not xml at all <<<")
+        )
+        with _mock_client(transport) as client:
+            with pytest.raises(FeedParseError) as exc_info:
+                fetch_latest_articles(feed_url=feed_url, client=client)
+
+    message = str(exc_info.value)
+    assert expected_present in message
+    for secret in unexpected_parts:
+        assert secret not in message
+
+
+# spectra-scenario: fetch-popular-articles / Redact feed URL secrets and malformed URLs on parse failure during popular path resolution
+@pytest.mark.parametrize(
+    ("feed_url", "expected_present", "unexpected_parts", "use_stub_client"),
+    [
+        (
+            "https://user:secret@example.com:8443/atom.xml?token=abc#frag",
+            "https://example.com:8443/atom.xml",
+            ("user", "secret", "token=abc", "frag"),
+            False,
+        ),
+        (
+            "https://user:secret@example.com:bad/atom.xml?token=abc",
+            "<redacted URL>",
+            ("user", "secret", "example.com:bad", "token=abc"),
+            True,
+        ),
+    ],
+)
+def test_fetch_articles_by_paths_parse_error_redacts_url_secrets(
+    feed_url: str,
+    expected_present: str,
+    unexpected_parts: tuple[str, ...],
+    use_stub_client: bool,
+) -> None:
+    """Verify FeedParseError in fetch_articles_by_paths redacts URL secrets and malformed URLs."""
+    if use_stub_client:
+
+        class _StubClient:
+            def get(self, url: str, *, follow_redirects: bool = True) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    text="not xml at all <<<",
+                    request=httpx.Request("GET", "https://example.com/atom.xml"),
+                )
+
+        with pytest.raises(FeedParseError) as exc_info:
+            fetch_articles_by_paths(
+                ["/test-post/"],
+                feed_url=feed_url,
+                client=_StubClient(),  # type: ignore[arg-type]
+            )
+    else:
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, text="not xml at all <<<")
+        )
+        with _mock_client(transport) as client:
+            with pytest.raises(FeedParseError) as exc_info:
+                fetch_articles_by_paths(
+                    ["/test-post/"], feed_url=feed_url, client=client
+                )
+
+    message = str(exc_info.value)
+    assert expected_present in message
+    for secret in unexpected_parts:
+        assert secret not in message

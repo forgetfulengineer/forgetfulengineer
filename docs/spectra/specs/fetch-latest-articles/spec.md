@@ -7,7 +7,7 @@ Fetches, parses, normalizes, validates, deduplicates, resolves cover images, and
 ## Requirements
 
 ### Requirement: Fetch Atom feed over HTTP
-The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to `https://forgetfulengineer.github.io/atom.xml`) using `httpx` and following HTTP redirects (`follow_redirects=True`), accepting an optional injected `httpx.Client` for reuse and testability. The fetcher SHALL pass raw response bytes (`response.content`) together with normalized `response_headers` carrying an absolute `content-location` base URI to `feedparser.parse` so non-XML payloads are never interpreted as file paths or URLs, XML encoding declarations are honored, and relative entry `<link>` values resolve against the base URI. When the HTTP response includes a non-whitespace `Content-Location` header, `response_headers` SHALL resolve that header value to an absolute URI against the final response URL and use it as `content-location`; when `Content-Location` is absent or whitespace-only, `response_headers` SHALL fall back to the final response URL as `content-location` (while XML `xml:base` remains honored by `feedparser` per RFC 3986). When the HTTP response omits `Content-Type` (or provides an empty/whitespace-only value), `response_headers` SHALL default `content-type` to `application/xml` without a `charset` parameter so payloads lacking an XML encoding declaration decode as UTF-8 rather than `iso-8859-1` while XML encoding declarations remain respected. The fetcher SHALL raise an explicit error on HTTP errors, timeouts, connection failures, or unparseable feed payloads—including when `feedparser` flags `bozo` or lacks `version` and entry validation yields zero valid entries—so downstream callers never mistake a failed fetch for an empty feed.
+The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to `https://forgetfulengineer.github.io/atom.xml`) using `httpx` and following HTTP redirects (`follow_redirects=True`), accepting an optional injected `httpx.Client` for reuse and testability. The fetcher SHALL pass raw response bytes (`response.content`) together with normalized `response_headers` carrying an absolute `content-location` base URI to `feedparser.parse` so non-XML payloads are never interpreted as file paths or URLs, XML encoding declarations are honored, and relative entry `<link>` values resolve against the base URI. When the HTTP response includes a non-whitespace `Content-Location` header, `response_headers` SHALL resolve that header value to an absolute URI against the final response URL and use it as `content-location`; when `Content-Location` is absent or whitespace-only, `response_headers` SHALL fall back to the final response URL as `content-location` (while XML `xml:base` remains honored by `feedparser` per RFC 3986). When the HTTP response omits `Content-Type` (or provides an empty/whitespace-only value), `response_headers` SHALL default `content-type` to `application/xml` without a `charset` parameter so payloads lacking an XML encoding declaration decode as UTF-8 rather than `iso-8859-1` while XML encoding declarations remain respected. The fetcher SHALL raise `FeedParseError` on unparseable or incomplete feed payloads—whenever `feedparser` flags `bozo` with an exception other than `NonXMLContentType`, or lacks `version`, even when `parsed.entries` is non-empty—so downstream callers never mistake a failed or truncated fetch for a complete or empty feed. When `bozo_exception` is `feedparser.NonXMLContentType` and `version` is present, parsing SHALL continue. In `FeedParseError` messages, the fetcher SHALL include only the configured feed URL's safe scheme, host (with brackets for IPv6), port, and path, omitting userinfo, query, and fragment; if the URL cannot be safely parsed for display, the fetcher SHALL use the fixed placeholder `<redacted URL>` and SHALL NOT expose the raw URL. The fetcher SHALL raise an explicit error on HTTP errors, timeouts, or connection failures.
 
 #### Scenario: Successful HTTP 200 fetch and parse
 - **GIVEN** an HTTP client returning `200 OK` with a valid Atom XML payload
@@ -18,6 +18,7 @@ The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to 
 - **GIVEN** an HTTP client returning a `301` or `302` redirect from the configured feed URL to a valid Atom feed response
 - **WHEN** the Atom fetcher runs
 - **THEN** it requests the redirect target and parses the final response body into validated `Article` instances
+
 #### Scenario: Non-UTF-8 XML decoded via XML declaration
 - **GIVEN** an HTTP client returning `200 OK` with raw XML bytes declaring a non-UTF-8 encoding (such as `iso-8859-1`) and no charset in the HTTP `Content-Type` header
 - **WHEN** the Atom fetcher runs
@@ -59,10 +60,21 @@ The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to 
 - **WHEN** the Atom fetcher runs
 - **THEN** the fetcher raises `FeedParseError` without attempting external URL or local file reads
 
-#### Scenario: Bozo or versionless feed with only invalid entries
-- **GIVEN** an HTTP client returning `200 OK` with malformed XML where `feedparser` flags `bozo` (or lacks `version`) and salvages one or more incomplete `<entry>` elements that all fail `_parse_entry` validation
+#### Scenario: Bozo or versionless feed with partial entries is rejected
+- **GIVEN** an HTTP client returning `200 OK` with malformed XML where `feedparser` flags `bozo` with an exception other than `NonXMLContentType` (or lacks `version`) and still returns one or more `<entry>` elements (whether valid or invalid)
 - **WHEN** the Atom fetcher runs
-- **THEN** the fetcher raises `FeedParseError` instead of returning an empty list
+- **THEN** the fetcher raises `FeedParseError` instead of returning partial entries or an empty list
+
+#### Scenario: NonXMLContentType feed with valid version continues parsing
+- **GIVEN** an HTTP client returning `200 OK` with a non-XML `Content-Type` header (such as `text/plain`) and a well-formed Atom XML body for which `feedparser` sets `bozo_exception` to `NonXMLContentType` and sets `version`
+- **WHEN** the Atom fetcher runs
+- **THEN** the fetcher does not raise `FeedParseError` and returns validated `Article` instances
+
+#### Scenario: Feed parse error redacts URL secrets and malformed URLs
+- **GIVEN** an HTTP client returning a malformed Atom payload for `https://user:secret@example.com:8443/atom.xml?token=abc#frag` or a malformed feed URL such as `https://user:secret@example.com:bad/atom.xml?token=abc`
+- **WHEN** the Atom fetcher raises `FeedParseError`
+- **THEN** for the valid URL, the exception message contains `https://example.com:8443/atom.xml` and excludes `user`, `secret`, `token=abc`, and `frag`
+- **AND** for the malformed URL, the exception message contains `<redacted URL>` and excludes the raw URL
 
 #### Scenario: Valid empty Atom feed returns empty list
 - **GIVEN** an HTTP client returning `200 OK` with a well-formed Atom `<feed>` document (`bozo` is false and `version` is present) containing zero `<entry>` elements
@@ -71,12 +83,12 @@ The fetcher SHALL retrieve the Atom feed from the configured URL (defaulting to 
 
 
 <!-- @trace
-source: validate-popular-redirect-hops
-updated: 2026-12-17
+source: reject-incomplete-atom-feed
+updated: 2026-12-27
 code:
-  - src/github_profile/fetchers/popular.py
+  - src/github_profile/fetchers/atom.py
 tests:
-  - tests/test_popular_fetcher.py
+  - tests/test_atom_fetcher.py
 -->
 
 ---
@@ -256,4 +268,30 @@ code:
   - src/github_profile/fetchers/atom.py
 tests:
   - tests/test_atom_fetcher.py
+-->
+
+---
+### Requirement: Reject non-finite latest Atom fetch timeout before requests
+
+The latest Atom article fetcher SHALL reject a timeout that is not finite or is less than or equal to zero before sending any HTTP request. It SHALL raise ValueError for NaN, positive infinity, negative infinity, zero, and negative values.
+
+#### Scenario: Reject invalid latest Atom timeout before request
+
+- **GIVEN** fetch_latest_articles receives NaN, positive infinity, negative infinity, zero, or a negative timeout
+- **WHEN** the fetcher is called with an HTTP client
+- **THEN** it raises ValueError before sending an HTTP request
+
+<!-- @trace
+source: enforce-finite-popular-fetch-timeouts
+updated: 2026-12-24
+code:
+  - src/github_profile/fetchers/atom.py
+  - src/github_profile/fetchers/popular_articles.py
+  - src/github_profile/fetchers/algolia.py
+  - src/github_profile/fetchers/popular.py
+tests:
+  - tests/test_popular_fetcher.py
+  - tests/test_algolia_fetcher.py
+  - tests/test_atom_fetcher.py
+  - tests/test_popular_articles.py
 -->

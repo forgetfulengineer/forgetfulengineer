@@ -432,11 +432,23 @@ def test_fetch_popular_articles_invalid_limit_raises(bad_limit: int) -> None:
         fetch_popular_articles(limit=bad_limit)
 
 
-@pytest.mark.parametrize("bad_timeout", [0.0, -5.0])
+# spectra-scenario: fetch-popular-articles / Reject invalid Popular API timeout before request
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [float("nan"), float("inf"), float("-inf"), 0.0, -5.0],
+)
 def test_fetch_popular_articles_invalid_timeout_raises(bad_timeout: float) -> None:
-    """Verify timeout <= 0 raises ValueError."""
-    with pytest.raises(ValueError, match="timeout"):
-        fetch_popular_articles(timeout=bad_timeout)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_success_payload(month=[]))
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        with pytest.raises(ValueError, match="timeout"):
+            fetch_popular_articles(client=client, timeout=bad_timeout)
+
+    assert requests == []
 
 
 # spectra-scenario: fetch-popular-articles / Preserve API order, limit to 5, and assign 1-based contiguous rank
@@ -587,6 +599,29 @@ def test_fetch_popular_articles_normalizes_and_deduplicates_equivalent_paths() -
 def test_normalize_popular_path_cases(raw_path: str, expected: str | None) -> None:
     """Verify path normalization and invalid path rejection rules."""
     assert normalize_popular_path(raw_path) == expected
+
+
+# spectra-scenario: fetch-popular-articles / Repeated normalization preserves encoded percent signs
+# spectra-scenario: fetch-popular-articles / Preserve reserved characters and Unicode across normalization
+# spectra-scenario: fetch-popular-articles / Reject a decoded space
+@pytest.mark.parametrize(
+    ("raw_path", "expected"),
+    [
+        ("/AI/%70ost/", "/AI/post/"),
+        ("/Topic/100%2520done/", "/Topic/100%2520done/"),
+        ("/AI/%25/", "/AI/%25/"),
+        ("/AI/%3F%23/", "/AI/%3F%23/"),
+        ("/AI/%E4%B8%AD%E6%96%87/", "/AI/中文/"),
+        ("/Topic/100%20done/", None),
+    ],
+)
+def test_normalize_popular_path_is_idempotent(
+    raw_path: str, expected: str | None
+) -> None:
+    normalized = normalize_popular_path(raw_path)
+    assert normalized == expected
+    if normalized is not None:
+        assert normalize_popular_path(normalized) == normalized
 
 
 def test_fetch_popular_articles_skips_non_dict_or_missing_path_with_warning(
