@@ -7,8 +7,9 @@ from github_profile.fetchers.algolia import (
 from github_profile.fetchers.atom import (
     DEFAULT_ATOM_FEED_URL,
     FeedParseError,
-    fetch_articles_by_paths,
-    fetch_latest_articles,
+    ParsedAtomEntry,
+    fetch_atom_entries,
+    resolve_cover_url,
 )
 from github_profile.fetchers.popular import (
     DEFAULT_POPULAR_API_URL,
@@ -16,7 +17,6 @@ from github_profile.fetchers.popular import (
     fetch_popular_articles,
     normalize_popular_path,
 )
-from github_profile.fetchers.popular_articles import fetch_popular_article_results
 
 __all__ = [
     "DEFAULT_ATOM_FEED_URL",
@@ -24,12 +24,12 @@ __all__ = [
     "AlgoliaIntegrationError",
     "AlgoliaConfigurationError",
     "FeedParseError",
+    "ParsedAtomEntry",
     "PopularApiError",
-    "fetch_latest_articles",
-    "fetch_articles_by_paths",
+    "fetch_atom_entries",
     "fetch_popular_articles",
-    "fetch_popular_article_results",
     "normalize_popular_path",
     "resolve_algolia_record",
+    "resolve_cover_url",
     "search_algolia_records",
 ]
