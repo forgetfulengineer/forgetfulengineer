@@ -1,0 +1,10 @@
+## 1. 實作 `atom.py` URL 遮罩與畸形封面 URL 防禦
+
+- [x] 1.1 修改 `src/github_profile/fetchers/atom.py`：完成「1. 以 inline 條件重用 `_sanitize_url_for_error()` 遮罩 entry URL warning log」與「2. `_parse_entry()` 的 `ValidationError` warning 改輸出欄位錯誤摘要」，對應 `Deduplicate Atom entries into canonical path map` 需求。於 `_fetch_atom_entries()` 記錄無法正規化的 URL path 時改傳 `_sanitize_url_for_error(str(entry.url))`；於 `_parse_entry()` 兩個 warning 分支以 inline 判斷僅對非空字串 `link` 呼叫 `_sanitize_url_for_error()`（保留 `None`／空白值原貌，不新增 helper 或 `"<missing>"` sentinel），並將 `Article` `ValidationError` 改輸出不含 `input_value` 的欄位錯誤摘要（`<loc>: <msg>`）；不變更 `ParsedAtomEntry` 欄位型別。驗證目標：程式碼檢視確認無新增 helper、無修改 `popular.py` 與 `ParsedAtomEntry`，並由任務 2.1 的 `uv run pytest tests/test_atom_fetcher.py` 驗證。
+- [x] 1.2 [after: 1.1] 修改 `src/github_profile/fetchers/atom.py`：完成「3. `resolve_cover_url()` 捕捉 `urlparse()` 的 `ValueError` 並直接 fallback」，對應 `Resolve and verify article cover image` 需求。於 `resolve_cover_url()` 以 `try ... except ValueError` 包裹 `urlparse(article_url).path`，捕捉到 `ValueError` 時立即回傳 `FALLBACK_COVER_URL` 且不發出任何 HTTP 請求。驗證目標：由任務 2.2 的 `uv run pytest tests/test_atom_fetcher.py` 驗證。
+
+## 2. 補齊單元測試與品質檢查
+
+- [x] 2.1 [after: 1.1] 修改 `tests/test_atom_fetcher.py`：新增 `Deduplicate Atom entries into canonical path map` warning log 遮罩測試案例，涵蓋（a）含 userinfo / query / fragment 的 non-normalizable URL（`https://user:secret@example.com/?token=abc#frag`）、（b）含相同敏感元件的無效 `published` entry、與（c）含敏感元件且觸發 `Article` `ValidationError` 的 entry（如無效 port 的 `https://user:secret@example.com:bad/post/?token=abc#frag`），斷言相關 entry 被跳過、正常 entry 仍保留，且 warning log 不含 `user`、`secret`、`token=abc`、`frag`。驗證目標：`uv run pytest tests/test_atom_fetcher.py` 通過新增案例。
+- [x] 2.2 [after: 1.2, 2.1] 修改 `tests/test_atom_fetcher.py`：新增 `Resolve and verify article cover image` 畸形 URL 測試案例，呼叫 `resolve_cover_url("http://[::1", client=client)`，斷言不拋出例外、零 HTTP 請求，並回傳 `FALLBACK_COVER_URL`。驗證目標：`uv run pytest tests/test_atom_fetcher.py` 全數通過。
+- [x] 2.3 [after: 2.2] 執行最終靜態檢查與格式驗證（無檔案修改），確認所有受影響檔案符合專案規範。驗證目標：`uv run pytest tests/test_atom_fetcher.py`、`uv run ruff check` 與 `uv run ruff format --check` 皆回傳 exit code 0 且零錯誤。

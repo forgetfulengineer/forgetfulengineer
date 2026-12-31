@@ -96,8 +96,14 @@ def _parse_entry(entry: feedparser.FeedParserDict) -> ParsedAtomEntry | None:
     """Validate and convert a feedparser entry into a ParsedAtomEntry."""
     published_at = _parse_published(entry)
     if published_at is None:
+        raw_link = entry.get("link")
+        safe_link = (
+            _sanitize_url_for_error(raw_link)
+            if isinstance(raw_link, str) and raw_link.strip()
+            else raw_link
+        )
         logger.warning(
-            "Skipping entry without valid published timestamp: %s", entry.get("link")
+            "Skipping entry without valid published timestamp: %s", safe_link
         )
         return None
 
@@ -112,8 +118,18 @@ def _parse_entry(entry: feedparser.FeedParserDict) -> ParsedAtomEntry | None:
             tags=tags,
         )
     except ValidationError as exc:
+        raw_link = entry.get("link")
+        safe_link = (
+            _sanitize_url_for_error(raw_link)
+            if isinstance(raw_link, str) and raw_link.strip()
+            else raw_link
+        )
+        error_summary = "; ".join(
+            f"{'.'.join(str(part) for part in err['loc'])}: {err['msg']}"
+            for err in exc.errors()
+        )
         logger.warning(
-            "Skipping invalid article entry (%s): %s", entry.get("link"), exc
+            "Skipping invalid article entry (%s): %s", safe_link, error_summary
         )
         return None
 
@@ -143,7 +159,12 @@ def resolve_cover_url(
     max_attempts: int = DEFAULT_COVER_MAX_ATTEMPTS,
 ) -> str:
     """Derive cover URL from slug and verify availability with bounded retries."""
-    slug = urlparse(article_url).path.rstrip("/").split("/")[-1]
+    try:
+        path = urlparse(article_url).path
+    except ValueError:
+        return FALLBACK_COVER_URL
+
+    slug = path.rstrip("/").split("/")[-1]
     if not slug:
         return FALLBACK_COVER_URL
 
@@ -235,7 +256,8 @@ def _fetch_atom_entries(
         canonical_path = normalize_popular_path(urlsplit(str(entry.url)).path)
         if canonical_path is None:
             logger.warning(
-                "Skipping entry with non-normalizable URL path: %s", entry.url
+                "Skipping entry with non-normalizable URL path: %s",
+                _sanitize_url_for_error(str(entry.url)),
             )
             continue
         existing = entries.get(canonical_path)

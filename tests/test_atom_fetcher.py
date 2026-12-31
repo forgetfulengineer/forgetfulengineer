@@ -1019,3 +1019,102 @@ def test_fetch_atom_entries_parse_error_redacts_url_secrets(
     assert expected_present in message
     for secret in unexpected_parts:
         assert secret not in message
+
+
+# spectra-scenario: fetch-latest-articles / Warning logs redact entry URL secrets and ValidationError input values
+# spectra-scenario: fetch-latest-articles / Warning logs redact entry URL secrets and ValidationError input values / Warning log redaction cases
+@pytest.mark.parametrize(
+    ("entry_link", "published_tag", "expected_present"),
+    [
+        (
+            "https://user:secret@example.com/?token=abc#frag",
+            "<published>2026-11-23T11:04:22.000Z</published>",
+            "https://example.com/",
+        ),
+        (
+            "https://user:secret@example.com/post/?token=abc#frag",
+            "<published>not-a-date</published>",
+            "https://example.com/post/",
+        ),
+        (
+            "https://user:secret@example.com:bad/post/?token=abc#frag",
+            "<published>2026-11-23T11:04:22.000Z</published>",
+            "<redacted URL>",
+        ),
+    ],
+)
+def test_fetch_atom_entries_warning_logs_redact_entry_url_secrets(
+    caplog: pytest.LogCaptureFixture,
+    entry_link: str,
+    published_tag: str,
+    expected_present: str,
+) -> None:
+    """Verify warning logs redact userinfo, query, fragment, and ValidationError input values."""
+    xml = f"""<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Sensitive URL Feed</title>
+  <entry>
+    <title>Sensitive Entry</title>
+    <link href="{entry_link}"/>
+    {published_tag}
+  </entry>
+  <entry>
+    <title>Valid Entry</title>
+    <link href="https://forgetfulengineer.github.io/valid-post/"/>
+    <published>2026-11-24T11:04:22.000Z</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with caplog.at_level("WARNING"):
+        with _mock_client(transport) as client:
+            result = fetch_atom_entries(client=client)
+
+    assert list(result) == ["/valid-post/"]
+    assert caplog.records
+    combined = "\n".join(record.getMessage() for record in caplog.records)
+    assert expected_present in combined
+    for secret in ("user", "secret", "token=abc", "frag"):
+        assert secret not in combined
+
+
+# spectra-scenario: fetch-latest-articles / Warning logs redact entry URL secrets and ValidationError input values
+def test_fetch_atom_entries_warning_log_preserves_missing_link(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify missing entry link stays distinguishable instead of becoming '<redacted URL>'."""
+    xml = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Missing Link Feed</title>
+  <entry>
+    <title>Missing Link Entry</title>
+    <published>not-a-date</published>
+  </entry>
+</feed>
+"""
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=xml))
+    with caplog.at_level("WARNING"):
+        with _mock_client(transport) as client:
+            result = fetch_atom_entries(client=client)
+
+    assert result == {}
+    assert caplog.records
+    combined = "\n".join(record.getMessage() for record in caplog.records)
+    assert "<redacted URL>" not in combined
+    assert "None" in combined
+
+
+# spectra-scenario: fetch-latest-articles / Malformed article URL falls back without HTTP request
+def test_resolve_cover_url_malformed_url_falls_back_without_request() -> None:
+    """Verify malformed URL returning ValueError from urlparse falls back without HTTP requests."""
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200)
+
+    with _mock_client(httpx.MockTransport(handler)) as client:
+        result = resolve_cover_url("http://[::1", client=client)
+
+    assert requests == []
+    assert result == "https://forgetfulengineer.github.io/img/og_image.png"
