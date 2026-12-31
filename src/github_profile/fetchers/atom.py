@@ -27,8 +27,8 @@ class FeedParseError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
-class _ParsedEntry:
-    """Validated intermediate entry keeping full UTC datetime for sorting."""
+class ParsedAtomEntry:
+    """Validated Atom entry keeping full UTC naive datetime for downstream sorting."""
 
     title: str
     url: HttpUrl
@@ -92,8 +92,8 @@ def _extract_categories_and_tags(
     return categories, tags
 
 
-def _parse_entry(entry: feedparser.FeedParserDict) -> _ParsedEntry | None:
-    """Validate and convert a feedparser entry into an intermediate _ParsedEntry."""
+def _parse_entry(entry: feedparser.FeedParserDict) -> ParsedAtomEntry | None:
+    """Validate and convert a feedparser entry into a ParsedAtomEntry."""
     published_at = _parse_published(entry)
     if published_at is None:
         logger.warning(
@@ -117,7 +117,7 @@ def _parse_entry(entry: feedparser.FeedParserDict) -> _ParsedEntry | None:
         )
         return None
 
-    return _ParsedEntry(
+    return ParsedAtomEntry(
         title=draft.title,
         url=draft.url,
         published_at=published_at,
@@ -136,7 +136,7 @@ def _check_cover_status(client: httpx.Client, cover_url: str) -> int:
         return get_response.status_code
 
 
-def _resolve_cover_url(
+def resolve_cover_url(
     article_url: str,
     *,
     client: httpx.Client,
@@ -220,121 +220,42 @@ def _fetch_parsed_feed(
     return parsed
 
 
-def _fetch_and_build_articles(
+def _fetch_atom_entries(
     feed_url: str,
     *,
     client: httpx.Client,
-    limit: int,
-) -> list[Article]:
-    """Fetch Atom XML, sort/deduplicate entries, and resolve covers for top entries."""
+) -> dict[str, ParsedAtomEntry]:
+    """Fetch Atom XML once and build a deduplicated canonical-path entry map."""
     parsed = _fetch_parsed_feed(feed_url, client=client)
-
-    entries: list[_ParsedEntry] = []
-    for raw_entry in parsed.entries:
-        parsed_entry = _parse_entry(raw_entry)
-        if parsed_entry is not None:
-            entries.append(parsed_entry)
-
-    entries.sort(key=lambda item: item.published_at, reverse=True)
-
-    selected: list[_ParsedEntry] = []
-    seen_urls: set[str] = set()
-    for entry in entries:
-        url_key = str(entry.url)
-        if url_key in seen_urls:
-            continue
-        seen_urls.add(url_key)
-        selected.append(entry)
-        if len(selected) >= limit:
-            break
-
-    return [
-        Article(
-            title=entry.title,
-            url=entry.url,
-            cover=_resolve_cover_url(str(entry.url), client=client),
-            published=entry.published_at.date(),
-            categories=entry.categories,
-            tags=entry.tags,
-        )
-        for entry in selected
-    ]
-
-
-def _fetch_articles_by_paths(
-    feed_url: str,
-    paths: set[str],
-    *,
-    client: httpx.Client,
-) -> list[Article]:
-    """Build Articles for exact requested paths found anywhere in the feed."""
-    if not paths:
-        return []
-
-    parsed = _fetch_parsed_feed(feed_url, client=client)
-    entries: dict[str, _ParsedEntry] = {}
+    entries: dict[str, ParsedAtomEntry] = {}
     for raw_entry in parsed.entries:
         entry = _parse_entry(raw_entry)
         if entry is None:
             continue
         canonical_path = normalize_popular_path(urlsplit(str(entry.url)).path)
-        if canonical_path is None or canonical_path not in paths:
+        if canonical_path is None:
+            logger.warning(
+                "Skipping entry with non-normalizable URL path: %s", entry.url
+            )
             continue
         existing = entries.get(canonical_path)
         if existing is None or entry.published_at > existing.published_at:
             entries[canonical_path] = entry
-
-    return [
-        Article(
-            title=entry.title,
-            url=entry.url,
-            cover=_resolve_cover_url(str(entry.url), client=client),
-            published=entry.published_at.date(),
-            categories=entry.categories,
-            tags=entry.tags,
-        )
-        for entry in entries.values()
-    ]
+    return entries
 
 
-def fetch_articles_by_paths(
-    paths: list[str],
+def fetch_atom_entries(
     feed_url: str = DEFAULT_ATOM_FEED_URL,
     *,
     client: httpx.Client | None = None,
     timeout: float = 10.0,
-) -> list[Article]:
-    """Fetch full Atom Feed and return Articles for requested exact URL paths."""
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("timeout must be a positive finite value")
-    normalized_paths = {
-        canonical_path
-        for raw_path in paths
-        if (canonical_path := normalize_popular_path(raw_path)) is not None
-    }
-    if client is not None:
-        return _fetch_articles_by_paths(feed_url, normalized_paths, client=client)
-    with httpx.Client(timeout=timeout) as managed_client:
-        return _fetch_articles_by_paths(
-            feed_url, normalized_paths, client=managed_client
-        )
-
-
-def fetch_latest_articles(
-    feed_url: str = DEFAULT_ATOM_FEED_URL,
-    *,
-    client: httpx.Client | None = None,
-    limit: int = 5,
-    timeout: float = 10.0,
-) -> list[Article]:
-    """Fetch, parse, normalize, validate, and return the latest articles."""
-    if limit <= 0:
-        raise ValueError("limit must be greater than 0")
+) -> dict[str, ParsedAtomEntry]:
+    """Fetch and parse the Atom feed once into a canonical-path map."""
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be a positive finite value")
 
     if client is not None:
-        return _fetch_and_build_articles(feed_url, client=client, limit=limit)
+        return _fetch_atom_entries(feed_url, client=client)
 
     with httpx.Client(timeout=timeout) as managed_client:
-        return _fetch_and_build_articles(feed_url, client=managed_client, limit=limit)
+        return _fetch_atom_entries(feed_url, client=managed_client)
