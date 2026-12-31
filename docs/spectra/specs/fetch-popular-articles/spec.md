@@ -252,7 +252,7 @@ tests:
 
 ---
 ### Requirement: Search Algolia with bounded Multi-Queries batches
-The Algolia fetcher SHALL use an independently configured HTTPX client to send POST requests to https://7ZUL91XZER-dsn.algolia.net/1/indexes/*/queries with X-Algolia-Application-Id, X-Algolia-API-Key, and JSON content type headers. The fetcher SHALL NOT apply authentication, default headers, cookies, or other client-level defaults from the HTTPX client supplied for Atom requests. The Algolia transport SHALL remain replaceable in tests without reusing the Atom client. It SHALL read the API key only from the process environment variable ALGOLIA_SEARCH_API_KEY and SHALL NOT log the key or request headers. If the variable is unset or empty, it SHALL raise an integration-level configuration error before sending a request. The fetcher SHALL NOT read a .env file directly. Each missing Path SHALL produce one operation with indexName "Forgetful engineer", the Path's final segment as query, and top-level search parameters hitsPerPage 5, restrictSearchableAttributes ["slug"], and attributesToRetrieve ["title", "permalink", "slug", "categories", "tags", "cover", "date"] in the same request object as indexName and query. A request SHALL contain at most 50 operations. The fetcher SHALL preserve operation-to-response correspondence and SHALL NOT send a request when there are no missing Paths.
+The Algolia fetcher SHALL use an independently configured HTTPX client to send POST requests to https://7ZUL91XZER-dsn.algolia.net/1/indexes/*/queries with X-Algolia-Application-Id, X-Algolia-API-Key, and JSON content type headers. The fetcher SHALL NOT accept or apply authentication, default headers, cookies, or other client-level defaults from any external HTTPX client. The Algolia transport SHALL remain replaceable in tests via its own `transport` parameter. It SHALL read the API key only from the process environment variable ALGOLIA_SEARCH_API_KEY and SHALL NOT log the key or request headers. If the variable is unset or empty, it SHALL raise an integration-level configuration error before sending a request. The fetcher SHALL NOT read a .env file directly. Each missing Path SHALL produce one operation with indexName "Forgetful engineer", the Path's final segment as query, and top-level search parameters hitsPerPage 5, restrictSearchableAttributes ["slug"], and attributesToRetrieve ["title", "permalink", "slug", "categories", "tags", "cover", "date"] in the same request object as indexName and query. A request SHALL contain at most 50 operations. The fetcher SHALL preserve operation-to-response correspondence and SHALL NOT send a request when there are no missing Paths.
 
 #### Scenario: Send the specified slug-only Algolia operation
 - **GIVEN** Popular Path "/Other/analyzing-five-cloud-service-models/" is absent from Atom
@@ -267,16 +267,15 @@ The Algolia fetcher SHALL use an independently configured HTTPX client to send P
 - **THEN** it sends two HTTP requests containing 50 and 1 operations
 - **AND** each response result maps to the originating Path in request order
 
-#### Scenario: Skip Algolia when Atom resolved every Popular Path
-- **GIVEN** every monthly Popular Path is present in the complete Atom Feed
-- **WHEN** the integration resolves the monthly list
-- **THEN** no Algolia HTTP request is sent
+#### Scenario: Skip Algolia HTTP requests on empty input
+- **GIVEN** `search_algolia_records` is called with an empty `paths` list
+- **WHEN** the fetcher runs
+- **THEN** it returns `[]` immediately without sending any Algolia HTTP request
 
-#### Scenario: Isolate Algolia from Atom client credentials and defaults
-- **GIVEN** the Atom HTTPX client has Basic or Bearer authentication and sensitive default headers, and Algolia uses a replaceable test transport
-- **WHEN** the integration sends an Algolia request for an Atom miss
-- **THEN** the Algolia request contains only its required Algolia request headers and no Atom client authentication or sensitive default headers
-- **AND** the Atom request continues to use the caller-supplied client
+#### Scenario: Isolate Algolia from external client credentials and defaults
+- **GIVEN** a caller uses an external HTTPX client configured with Basic or Bearer authentication and sensitive default headers, and supplies a replaceable `transport` to `search_algolia_records`
+- **WHEN** `search_algolia_records` sends an Algolia request
+- **THEN** it creates its own managed HTTPX client and the outgoing request contains only its required Algolia request headers without inheriting authentication, cookies, or default headers from any external client
 
 
 <!-- @trace

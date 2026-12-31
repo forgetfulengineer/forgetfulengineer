@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Fetches, parses, normalizes, validates, deduplicates, resolves cover images, and sorts the latest 5 articles from the configured Atom feed into unified `Article` models for downstream storage and Profile README generation.
+Fetches the configured Atom feed once via `fetch_atom_entries()`, parses valid entries into frozen `ParsedAtomEntry` snapshots, and deduplicates them into a complete canonical-path `dict[str, ParsedAtomEntry]` without sorting, limiting entry count, or checking cover images. Cover image resolution is handled independently by `resolve_cover_url()`, and sorting or limiting to the latest N articles is downstream responsibility.
 
 ## Requirements
 
@@ -116,7 +116,7 @@ The `Article` Pydantic model SHALL define required fields `title` (non-empty `st
 #### Scenario: Missing or unparseable published timestamp
 - **GIVEN** an Atom entry with `updated` present but `published` missing or unparseable
 - **WHEN** the fetcher processes the feed entries
-- **THEN** the entry is excluded from the returned list and `updated` or current time is NOT substituted
+- **THEN** the entry is excluded from the returned map and `updated` or current time is NOT substituted
 
 #### Scenario: Missing or invalid required fields
 - **GIVEN** an Atom entry missing `title` or `link.href`, or containing an invalid URL or cover URL
@@ -125,7 +125,7 @@ The `Article` Pydantic model SHALL define required fields `title` (non-empty `st
 
 #### Scenario: Missing optional categories and tags
 - **GIVEN** an Atom entry with valid `title`, `link.href`, `cover`, and `published`, and no `category` elements
-- **WHEN** the fetcher builds the `Article`
+- **WHEN** the fetcher builds the `ParsedAtomEntry`
 - **THEN** `categories` and `tags` both default to `[]`
 
 
